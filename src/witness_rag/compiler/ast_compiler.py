@@ -1295,6 +1295,13 @@ class AstCypherCompiler:
         if spec.agg_var is not None and spec.agg_var in bound_vars:
             if spec.agg_var in grouped:
                 raise degenerate(spec.agg_var)
+            if (
+                grouped
+                and spec.agg_var in anchored
+                and spec.agg_fn in ("COUNT", "COUNT_DISTINCT")
+            ):
+                # One named node per group: the count is always 0 or 1.
+                raise degenerate(spec.agg_var)
             return spec.agg_var
         if target_var not in grouped and has_prop(target_var):
             chosen = target_var

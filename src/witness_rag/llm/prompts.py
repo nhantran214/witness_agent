@@ -14,6 +14,7 @@ from witness_rag.contracts.clauses import (
 )
 from witness_rag.memory.workspace import StateDigest
 from witness_rag.neo4j.schema_registry import SchemaSymbolRegistry
+from witness_rag.operators.mention_linker import LinkedMention, format_grounded_mentions
 from witness_rag.operators.observation import UNTRUSTED_CLOSE_TAG, UNTRUSTED_OPEN_TAG
 from witness_rag.operators.registry import (
     OPERATOR_DESCRIPTIONS,
@@ -149,6 +150,7 @@ def build_user_query_prompt(
     clause_plan: ClausePlan | None = None,
     state_digest: StateDigest | None = None,
     compile_first: bool = False,
+    grounded_mentions: Sequence[LinkedMention] = (),
 ) -> str:
     """Build per-query user-turn prompt keeping all dynamic state out of the system prefix."""
     lines: list[str] = [
@@ -178,6 +180,10 @@ def build_user_query_prompt(
     if compile_first:
         lines.append("")
         lines.extend(COMPILE_FIRST_GUIDANCE)
+    mention_lines = format_grounded_mentions(grounded_mentions)
+    if mention_lines:
+        lines.append("")
+        lines.extend(mention_lines)
 
     lines.append("")
     lines.append(

@@ -88,6 +88,8 @@ class PhaseAConfig(BaseModel):
     max_total_tokens: int = Field(default=32000, ge=1000)
     clause_planning: Literal["default", "llm"] = "llm"
     regime_a_compile_first: bool = True
+    # Compile-first prompt lists question spans that are exact node names, with their labels.
+    mention_grounding: bool = True
     cache_mode: CacheMode = "read_write"
     cache_db_path: str = "artifacts/cache/phase_a.sqlite"
     run_dir: str = "artifacts/runs/phase_a"
@@ -264,6 +266,7 @@ def run_phase_a(
         max_total_tokens=cfg.max_total_tokens,
         clause_planning=cfg.clause_planning,
         regime_a_compile_first=cfg.regime_a_compile_first,
+        mention_grounding=cfg.mention_grounding,
     )
     max_prompt_tokens, token_counter = prompt_budget_for(profile)
     budget = budget.model_copy(update={"max_prompt_tokens": max_prompt_tokens})
@@ -321,6 +324,7 @@ def run_phase_a(
         "max_steps": cfg.max_steps,
         "clause_planning": cfg.clause_planning,
         "regime_a_compile_first": cfg.regime_a_compile_first,
+        "mention_grounding": cfg.mention_grounding,
         "limit_per_split": limit_per_split,
         "metrics": summarize_outcomes(all_outcomes),
         "paired_comparisons": paired_comparisons(all_outcomes),

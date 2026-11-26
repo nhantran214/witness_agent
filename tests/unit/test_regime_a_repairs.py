@@ -120,18 +120,26 @@ def test_unbound_agg_var_aggregates_over_an_ungrouped_variable() -> None:
     assert res.raw_rows[0]["agg_value"] == 3
 
 
-def test_aggregating_a_variable_grouped_by_its_own_identity_is_rejected() -> None:
+def test_aggregating_a_variable_grouped_by_its_own_identity_is_its_property() -> None:
     """Live: `group_by=['n2.name'], agg_fn=MIN(n2.number_of_deaths)` returns each row's own
-    value; the fix is either sort_by+limit (argmin) or no group_by (one scalar)."""
-    res = _run_aggregate({
+    value. The compiler flags it; the executor returns that per-row value (an error message
+    was recovered from in 1 of 11 live trajectories)."""
+    from witness_rag.neo4j.schema_registry import SchemaRepairError
+
+    spec = {
         "root_var": "p", "root_label": "Person", "root_filters": _eq("Alice"),
         "hops": [_hop("p", "r", "m", "ACTED_IN", "Movie")],
         "target_var": "m", "group_by": ["m.name"],
         "agg_fn": "MIN", "agg_var": "m", "agg_prop": "year",
-    })
-    assert not res.ok
-    assert res.error_code == "DEGENERATE_AGGREGATION"
-    assert "sort_by" in (res.error_message or "") and "group_by" in (res.error_message or "")
+    }
+    _, executor, _, _ = _make_diamond_components()
+    with pytest.raises(SchemaRepairError) as exc:
+        executor.compiler.compile_aggregate_project(AggregatePlanSpec(**spec))
+    assert exc.value.error_code == "DEGENERATE_AGGREGATION"
+    res = _run_aggregate(spec)
+    assert res.ok
+    assert sorted(r["m_year"] for r in res.raw_rows) == [2022, 2024]
+    assert any("AST_REPAIR" in n for n in res.extra_notes)
 
 
 def test_count_of_identity_property_counts_nodes() -> None:

@@ -110,6 +110,34 @@ def _split_top_level(expr: str, sep: str) -> list[str]:
     return parts
 
 
+def _split_match_clauses(chain: str) -> list[tuple[bool, str]]:
+    """Split `MATCH a WHERE x OPTIONAL MATCH b ...` into (is_optional, body) at nesting depth 0."""
+    out: list[tuple[bool, str]] = []
+    depth = 0
+    i = 0
+    start: int | None = None
+    is_opt = False
+    while i < len(chain):
+        ch = chain[i]
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif depth == 0 and (i == 0 or not (chain[i - 1].isalnum() or chain[i - 1] == "_")):
+            for kw, opt in (("OPTIONAL MATCH", True), ("MATCH", False)):
+                end = i + len(kw)
+                if chain.startswith(kw, i) and (end >= len(chain) or not chain[end].isalnum()):
+                    if start is not None:
+                        out.append((is_opt, chain[start:i].strip()))
+                    is_opt, start = opt, end
+                    i = end - 1
+                    break
+        i += 1
+    if start is not None:
+        out.append((is_opt, chain[start:].strip()))
+    return out
+
+
 def _unbacktick(ident: str) -> str:
     s = ident.strip()
     if s.startswith("`") and s.endswith("`"):
@@ -1035,30 +1063,22 @@ class InMemoryMicroGraphClient:
             unwind_spec = (m_unw.group(1), m_unw.group(2))
             prefix = prefix[: m_unw.start()].strip()
 
-        # Split optional top-level WHERE at end of MATCH/OPTIONAL MATCH chain.
+        # Tokenize top-level MATCH / OPTIONAL MATCH clauses (not those inside EXISTS {...});
+        # each may carry its own WHERE, which filters the bindings right after that clause.
+        clauses: list[tuple[bool, str, str | None]] = []
+        for is_opt, body in _split_match_clauses(prefix):
+            parts = _split_top_level(body, " WHERE ")
+            clause_where = " WHERE ".join(parts[1:]) if len(parts) > 1 else None
+            if clause_where is not None and is_opt:
+                raise ValueError(f"Unsupported OPTIONAL MATCH ... WHERE in: {cypher!r}")
+            clauses.append((is_opt, parts[0].strip(), clause_where))
         where_str: str | None = None
-        where_parts = _split_top_level(prefix, " WHERE ")
-        if len(where_parts) > 1:
-            match_chain_str = where_parts[0]
-            where_str = " WHERE ".join(where_parts[1:])
-        else:
-            match_chain_str = prefix
-
-        # Tokenize MATCH / OPTIONAL MATCH clauses.
-        clause_tokens = re.split(r"\b(OPTIONAL MATCH|MATCH)\b", match_chain_str)
-        clauses: list[tuple[bool, str]] = []
-        i = 1
-        while i + 1 < len(clause_tokens):
-            kw = clause_tokens[i].strip()
-            body = clause_tokens[i + 1].strip()
-            clauses.append((kw == "OPTIONAL MATCH", body))
-            i += 2
 
         if not clauses:
             raise ValueError(f"No MATCH clauses in aggregate_project: {cypher!r}")
 
         # Seed bindings from root `MATCH (rootVar:`RootLabel`)`.
-        _, root_body = clauses[0]
+        _, root_body, root_where = clauses[0]
         m_root = re.match(r"^\(\s*([A-Za-z_]\w*)\s*:\s*`([^`]+)`\s*\)$", root_body)
         if not m_root:
             raise ValueError(f"Unsupported root MATCH in aggregate_project: {root_body!r}")
@@ -1066,13 +1086,19 @@ class InMemoryMicroGraphClient:
         bindings: list[dict[str, Any]] = [
             {root_var: node} for node in self.nodes_by_label.get(root_lbl, ())
         ]
+        if root_where is not None:
+            bindings = [env for env in bindings if self._eval_where(root_where, env, params)]
 
         # Expand hops. Comma-separated patterns in one MATCH clause share Neo4j's
         # relationship-uniqueness rule: no relationship binds twice within the clause.
-        for clause_idx, (is_opt, clause_body) in enumerate(clauses[1:], start=1):
+        for clause_idx, (is_opt, clause_body, clause_where) in enumerate(clauses[1:], start=1):
             used_key = f"__used_rels_{clause_idx}"
             for hop_body in _split_top_level(clause_body, ","):
                 bindings = self._expand_pattern(bindings, hop_body, is_opt, used_key)
+            if clause_where is not None:
+                bindings = [
+                    env for env in bindings if self._eval_where(clause_where, env, params)
+                ]
         bindings = [
             {k: v for k, v in env.items() if not k.startswith("__used_rels_")}
             for env in bindings
@@ -1196,10 +1222,10 @@ class InMemoryMicroGraphClient:
 
         if sort_expr is not None:
             # Resolve sort column key from returned row aliases.
-            sort_key = _unbacktick(sort_expr).replace(".", "_")
+            sort_key = sort_expr.replace("`", "").replace(".", "_")
             if rows and sort_key not in rows[0]:
                 # Fallback: try bare prop name or original expression.
-                alt = _unbacktick(sort_expr)
+                alt = sort_expr.replace("`", "")
                 sort_key = alt if alt in rows[0] else sort_key
             reverse = sort_dir.upper() == "DESC"
             rows.sort(

@@ -116,6 +116,18 @@ def _normalize_raw_plan_revision(raw_rev: Any) -> Any:
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.DOTALL)
 
 
+def _loads_first_object(text: str) -> Any:
+    """json.loads, but text after one complete JSON value (a second call, a stray brace) is
+    ignored; raises JSONDecodeError when the text does not start with a valid value."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        if not exc.msg.startswith("Extra data"):
+            raise
+        value, _ = json.JSONDecoder().raw_decode(text.lstrip())
+        return value
+
+
 def _strip_tool_call_tags(text: str) -> str:
     """Return the payload of a hermes-style `<tool_call>...</tool_call>` block if present."""
     match = _TOOL_CALL_TAG_RE.search(text)
@@ -207,6 +219,9 @@ class ToolCallParser:
                 decoded = json.loads(text)
             except json.JSONDecodeError as exc:
                 repaired = _repair_premature_arguments_close(text)
+                if repaired is None:
+                    with contextlib.suppress(json.JSONDecodeError):
+                        repaired = _loads_first_object(text)
                 if repaired is not None:
                     decoded = repaired
                 else:
@@ -259,7 +274,7 @@ class ToolCallParser:
                 args_dict: dict[str, Any] = {}
             else:
                 try:
-                    parsed_args = json.loads(raw_args_s)
+                    parsed_args = _loads_first_object(raw_args_s)
                 except json.JSONDecodeError as exc:
                     raise ToolCallParseError(
                         error_code="MALFORMED_ARGUMENTS_JSON",

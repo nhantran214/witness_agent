@@ -510,11 +510,30 @@ class ClauseVerifier:
         compiled_query: CompiledQuery | None = None,
         phase1_rows: Sequence[Mapping[str, Any]] | None = None,
         spot_check_sample: Mapping[str, Any] | None = None,
+        empty_certified: bool | None = None,
     ) -> VerificationFeedback:
-        """Deterministically verify SUBMIT_WITNESS against ClausePlan, Workspace, and Guardrails."""
+        """Deterministically verify SUBMIT_WITNESS against ClausePlan, Workspace, and Guardrails.
+
+        `empty_certified` (Regime A): whether an executed AGGREGATE_PROJECT came back empty with
+        every filter value present in the graph; None when no AST ran.
+        """
         regime = route_regime(request, clause_plan)
 
         # 1. Validate target_handle / empty_verified contract.
+        if submission.empty_verified and regime == "REGIME_A" and empty_certified is False:
+            return self._reject(
+                regime=regime,
+                reason_code="EMPTY_NOT_CERTIFIED",
+                message=(
+                    "No AGGREGATE_PROJECT so far is evidence of an empty answer: each empty one "
+                    "filtered on a value that no node of that label has (see "
+                    "ZERO_ROW_DIAGNOSIS), so the emptiness comes from the query, not the data."
+                ),
+                repair_hints=(
+                    "Re-run AGGREGATE_PROJECT with the existing names it suggests (or names "
+                    "found with ANCHOR_SEARCH), on the node type that carries them.",
+                ),
+            )
         if submission.empty_verified:
             if not self._has_executed_retrieval_step(workspace):
                 return self._reject(

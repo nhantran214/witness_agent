@@ -294,6 +294,17 @@ class SubmitWitnessInput(_BaseOperatorInput):
     )
     reasoning_summary: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_foreign_spec_keys(cls, data: Any) -> Any:
+        """Models copy the whole AGGREGATE_PROJECT call (source_handle, clause_ids, ...) into
+        compiled_plan_spec; keep only the AggregatePlanSpec fields."""
+        if isinstance(data, dict) and isinstance(data.get("compiled_plan_spec"), dict):
+            spec = data["compiled_plan_spec"]
+            allowed = AggregatePlanSpec.model_fields
+            data = {**data, "compiled_plan_spec": {k: v for k, v in spec.items() if k in allowed}}
+        return data
+
     @model_validator(mode="after")
     def _validate_target_or_empty(self) -> SubmitWitnessInput:
         if (

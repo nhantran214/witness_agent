@@ -76,6 +76,7 @@ from witness_rag.operators.executor import (
     OperatorExecutor,
     WitnessSubmissionPayload,
 )
+from witness_rag.operators.mention_linker import LinkedMention, NameIndex
 from witness_rag.operators.registry import AggregateProjectInput, OperatorRegistry
 from witness_rag.witness.minimality_audit import (
     MinimalityAuditReport,
@@ -133,6 +134,9 @@ class AgentBudgetConfig(BaseModel):
     # AGGREGATE_PROJECT so the whole question is written as one AST (guarded by the same
     # Clause-to-AST / lineage / spot-check verification) instead of a long operator chain.
     regime_a_compile_first: bool = False
+    # With compile-first, list question spans that are exact node names (and their labels) in
+    # the first prompt, so filters land on the right node type (value linking, no LLM call).
+    mention_grounding: bool = False
     max_witness_nodes: int = Field(default=50, ge=5)
     witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
 
@@ -245,6 +249,17 @@ def _without_redundant_additions(
 def _handle_sort_key(handle: str) -> tuple[str, int]:
     prefix, _, num = handle.partition("_")
     return (prefix, int(num) if num.isdigit() else 0)
+
+
+def _handle_has_rows(workspace: Workspace, handle: str | None) -> bool:
+    """Whether `handle` names a pool with entries or a table with rows."""
+    if handle is None:
+        return False
+    if handle in workspace.pools:
+        return workspace.get_pool(handle).size() > 0
+    if handle in workspace.tables:
+        return bool(workspace.get_table(handle).rows)
+    return False
 
 
 def _lineage_compiled_query(
@@ -413,6 +428,7 @@ class WitnessAgentOrchestrator:
         self.tier2_reranker = tier2_reranker
         self.domain_notes = domain_notes
         self.fallback_selector = fallback_selector or FallbackWitnessSelector()
+        self._name_index: NameIndex | None = None
 
     def _sync_clause_groundings(
         self,
@@ -499,6 +515,16 @@ class WitnessAgentOrchestrator:
         except Exception:
             return None
         return {str(r["element_id"]): dict(r.get("props") or {}) for r in res.rows}
+
+    def _grounded_mentions(self, question: str) -> list[LinkedMention]:
+        """Exact node names in the question (built once per graph; [] when disabled)."""
+        if not self.budget.mention_grounding:
+            return []
+        if self._name_index is None:
+            self._name_index = NameIndex.from_client(
+                self.executor.client, self.schema_registry, self.executor.compiler
+            )
+        return self._name_index.link(question)
 
     def _close_verified_submission(
         self,
@@ -758,6 +784,9 @@ class WitnessAgentOrchestrator:
                     clause_plan=active_plan,
                     state_digest=initial_digest,
                     compile_first=compile_first,
+                    grounded_mentions=(
+                        self._grounded_mentions(request.query) if compile_first else ()
+                    ),
                 ),
             },
         ]
@@ -803,6 +832,10 @@ class WitnessAgentOrchestrator:
         last_plan_spec: AggregatePlanSpec | None = None
         handle_to_compiled: dict[str, CompiledQuery] = {}
         handle_to_spec: dict[str, AggregatePlanSpec] = {}
+        # Empty AGGREGATE_PROJECT results: None until one runs, then whether any was certified
+        # (all filter values exist in the graph), gating empty_verified submissions.
+        empty_ast_certified: bool | None = None
+        handle_empty_cert: dict[str, bool] = {}
 
         final_artifact: WitnessArtifact | None = None
         audit_report: MinimalityAuditReport | None = None
@@ -1035,6 +1068,15 @@ class WitnessAgentOrchestrator:
                     agg_spec = exec_result.plan_spec or _extract_aggregate_spec(
                         parsed_call.arguments, workspace
                     )
+                    cert = (exec_result.data or {}).get("empty_certificate")
+                    if isinstance(cert, dict):
+                        empty_ast_certified = bool(empty_ast_certified) or bool(
+                            cert.get("certified")
+                        )
+                        if exec_result.output_handle is not None:
+                            handle_empty_cert[exec_result.output_handle] = bool(
+                                cert.get("certified")
+                            )
                     if agg_spec is not None:
                         last_plan_spec = agg_spec
                         if exec_result.output_handle is not None:
@@ -1055,6 +1097,22 @@ class WitnessAgentOrchestrator:
                 and exec_result.submission_payload is not None
             ):
                 submission = exec_result.submission_payload
+                if submission.empty_verified and _handle_has_rows(
+                    workspace, submission.target_handle
+                ):
+                    # The data contradicts the claim: submit what the handle holds.
+                    submission = submission.model_copy(update={"empty_verified": False})
+                if (
+                    regime_name == "REGIME_A"
+                    and submission.target_handle is not None
+                    and handle_empty_cert.get(submission.target_handle) is False
+                ):
+                    # COUNT 0 / SUM null over a filter value no node has: an empty claim.
+                    submission = submission.model_copy(update={"empty_verified": True})
+                target_is_pool = (
+                    submission.target_handle is not None
+                    and submission.target_handle in workspace.pools
+                )
                 lineage_compiled = (
                     _lineage_compiled_query(
                         submission.target_handle, workspace, handle_to_compiled
@@ -1078,14 +1136,20 @@ class WitnessAgentOrchestrator:
                     )
                     or last_compiled_query
                 )
+                # A submitted pool is the answer itself; replaying an AST spec over it (e.g.
+                # the spec of an earlier 0-row AGGREGATE_PROJECT) would replace its rows.
                 sub_spec = (
-                    submission.compiled_plan_spec
-                    or (
-                        handle_to_spec.get(submission.target_handle)
-                        if submission.target_handle
-                        else None
+                    None
+                    if target_is_pool
+                    else (
+                        submission.compiled_plan_spec
+                        or (
+                            handle_to_spec.get(submission.target_handle)
+                            if submission.target_handle
+                            else None
+                        )
+                        or last_plan_spec
                     )
-                    or last_plan_spec
                 )
                 phase1_rows = (
                     workspace.get_table(submission.target_handle).rows
@@ -1100,6 +1164,7 @@ class WitnessAgentOrchestrator:
                     submission=submission,
                     compiled_query=sub_compiled,
                     phase1_rows=phase1_rows,
+                    empty_certified=empty_ast_certified,
                 )
 
                 if feedback.accepted:

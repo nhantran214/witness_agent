@@ -55,6 +55,12 @@ from witness_rag.neo4j.schema_registry import (
     SchemaSymbolRegistry,
     escape_cypher_identifier,
 )
+from witness_rag.operators.ast_repair import (
+    fold_attribute_hops,
+    relationship_filters_to_hops,
+    rewrite_degenerate_aggregation,
+    split_qualified_agg_prop,
+)
 from witness_rag.operators.observation import (
     ObservationBuilder,
     extract_keyword_snippet,
@@ -198,6 +204,35 @@ class OperatorExecutionResult:
             error_code=self.error_code,
             db_latency_ms=self.db_latency_ms,
         )
+
+
+def _is_empty_result(spec: AggregatePlanSpec, rows: Sequence[Mapping[str, Any]]) -> bool:
+    """No rows, or one ungrouped aggregate computed over nothing (COUNT 0, SUM/MIN/... null)."""
+    if not rows:
+        return True
+    if spec.agg_fn is None or spec.group_by or len(rows) != 1:
+        return False
+    return rows[0].get(spec.agg_alias) in (0, None, [])
+
+
+def _value_variants(value: str) -> list[str]:
+    """Spelling variants of a filter value the question may have inflected or re-cased."""
+    out: list[str] = []
+    for v in (value.lower(), value.title(), value[:1].upper() + value[1:]):
+        out.append(v)
+    for base in (value, value.lower()):
+        if base.endswith("ies") and len(base) > 4:
+            out.append(base[:-3] + "y")
+        if base.endswith("es") and len(base) > 3:
+            out.append(base[:-2])
+        if base.endswith("s") and len(base) > 2:
+            out.append(base[:-1])
+        out.append(base + "s")
+    return [v for v in dict.fromkeys(out) if v != value]
+
+
+class _EntityRefNotFoundError(ValueError):
+    """An operator's only source/anchor is an EntityRef that names no node."""
 
 
 def _canonical_memo_key(op: OperatorName, parsed_args: BaseModel) -> str:
@@ -481,6 +516,23 @@ class OperatorExecutor:
 
         plan_rev: PlanRevision | None = getattr(parsed, "plan_revision", None)
 
+        try:
+            parsed, ref_notes = self._canonicalize_entity_refs(parsed)
+        except _EntityRefNotFoundError as exc:
+            return self._error_result(
+                operator=op_enum,
+                workspace=workspace,
+                error_code="ENTITY_REF_NOT_FOUND",
+                error_message=str(exc),
+                repair_hint=(
+                    "Copy ids exactly as observations print them (e.g. 'Label#Q123'), or pass "
+                    "the pool handle from ANCHOR_SEARCH instead of an entity ref."
+                ),
+                plan_revision=plan_rev,
+                clause_plan=clause_plan,
+                max_steps=max_steps,
+            )
+
         # Trajectory-scoped memoization (STRICTLY EXEMPT SUBMIT_WITNESS per U4/U5!).
         memo_key: str | None = None
         if op_enum != OperatorName.SUBMIT_WITNESS:
@@ -554,6 +606,8 @@ class OperatorExecutor:
             )
 
         result = replace(result, plan_revision=plan_rev)
+        if ref_notes:
+            result = replace(result, extra_notes=(*ref_notes, *result.extra_notes))
         if result.ok:
             self._record_graph_elements(result.captured_nodes, result.captured_edges)
             if memo_key is not None and op_enum != OperatorName.SUBMIT_WITNESS:
@@ -1376,6 +1430,51 @@ class OperatorExecutor:
         except Exception:
             return None, 0.0
 
+    def _anchor_side_edge_filters(
+        self,
+        cin: Any,
+        anchor_lbl: str | None,
+        anchor_eids: tuple[str, ...],
+        notes: list[str],
+    ) -> tuple[tuple[PropertyFilter, ...], tuple[str, ...]]:
+        """Edge filters on a property the relationship lacks but the anchor label has (e.g.
+        `occursIn.name = 'Canada'` over a fuzzy Country pool) select anchors, not edges."""
+        if not cin.edge_filters or not anchor_lbl:
+            return cin.edge_filters, anchor_eids
+        try:
+            rel = self.registry.resolve_rel(cin.rel_type)
+            lbl = self.registry.resolve_label(anchor_lbl)
+        except SchemaRepairError:
+            return cin.edge_filters, anchor_eids
+        on_anchor = [
+            f
+            for f in cin.edge_filters
+            if self.registry.rel_has_property(rel, f.prop) is False
+            and self.registry.label_has_property(lbl, f.prop)
+        ]
+        if not on_anchor:
+            return cin.edge_filters, anchor_eids
+        kept = tuple(f for f in cin.edge_filters if f not in on_anchor)
+        desc = ", ".join(f"{f.prop} {f.op} {f.value!r}" for f in on_anchor)
+        if cin.anchor_entity_ref is not None:
+            notes.append(
+                f"[FILTER_REPAIR] '{rel}' edges have no {desc}; the anchor entity already "
+                "fixes it, so the filter was dropped."
+            )
+            return kept, anchor_eids
+        try:
+            probe = self.compiler.compile_exact_prop_search(lbl, on_anchor, limit=500)
+            hit_eids = [str(r["element_id"]) for r in self.client.execute_compiled(probe).rows]
+        except Exception:  # noqa: BLE001 - leave the call as written if the probe fails
+            return cin.edge_filters, anchor_eids
+        pool_set = set(anchor_eids)
+        narrowed = tuple(e for e in hit_eids if e in pool_set) or tuple(hit_eids)
+        notes.append(
+            f"[FILTER_REPAIR] '{rel}' edges have no {desc}; applied it to the {lbl} anchors "
+            f"instead ({len(narrowed)} of {len(anchor_eids)} kept)."
+        )
+        return kept, narrowed
+
     def _exec_pattern_intersect(
         self,
         args: PatternIntersectInput,
@@ -1386,6 +1485,7 @@ class OperatorExecutor:
         resolved_constraints: list[IntersectionConstraint] = []
         diagnostics_info: list[dict[str, Any]] = []
         has_empty_anchor_pool = False
+        pi_notes: list[str] = []
 
         for idx, cin in enumerate(args.constraints):
             anchor_eids: tuple[str, ...] = ()
@@ -1402,8 +1502,12 @@ class OperatorExecutor:
                 if anchor_lbl is None and len(pool.labels_present) == 1:
                     anchor_lbl = pool.labels_present[0]
                 anchor_desc = f"handle:{cin.anchor_handle}(size={pool.size()})"
-                if pool.size() == 0:
-                    has_empty_anchor_pool = True
+
+            edge_filters, anchor_eids = self._anchor_side_edge_filters(
+                cin, anchor_lbl, anchor_eids, pi_notes
+            )
+            if cin.anchor_entity_ref is None and not anchor_eids:
+                has_empty_anchor_pool = True
 
             base_c = IntersectionConstraint(
                 clause_id=cin.clause_id,
@@ -1412,7 +1516,7 @@ class OperatorExecutor:
                 anchor_label=anchor_lbl,
                 rel_type=cin.rel_type,
                 direction=cin.direction,
-                edge_filters=cin.edge_filters,
+                edge_filters=edge_filters,
             )
             if cin.anchor_entity_ref is None and not anchor_eids:
                 deg: int | None = 0
@@ -1453,7 +1557,7 @@ class OperatorExecutor:
                 parent_handles=parent_handles,
                 total_matched=0,
                 anchor_degree_diagnostics=tuple(diagnostics_info),
-                extra_notes=("Empty anchor pool caused 0-row hard intersection.",),
+                extra_notes=(*pi_notes, "Empty anchor pool caused 0-row hard intersection."),
                 db_latency_ms=db_ms,
             )
 
@@ -1483,6 +1587,7 @@ class OperatorExecutor:
                     parent_handles=parent_handles,
                     total_matched=0,
                     anchor_degree_diagnostics=tuple(diagnostics_info),
+                    extra_notes=tuple(pi_notes),
                     db_latency_ms=db_ms,
                 )
             active_constraints = non_empty
@@ -1590,6 +1695,7 @@ class OperatorExecutor:
             truncated=len(entries) >= args.k,
             anchor_degree_diagnostics=empty_diag,
             payload_lines=payload_lines,
+            extra_notes=tuple(pi_notes),
             db_latency_ms=db_ms,
             data={"soft_relaxation_used": compiled.soft_relaxation_used},
         )
@@ -1944,6 +2050,139 @@ class OperatorExecutor:
             label, PropertyFilter(prop=self.compiler.domain_id_prop, value=str(ref.domain_id))
         )
 
+    def _find_node_ids(
+        self, label: str, flt: PropertyFilter, *, limit: int
+    ) -> list[tuple[DomainId, str]] | None:
+        """(domain_id, element_id) of `label` nodes matching `flt`; None if the probe failed."""
+        try:
+            probe = self.compiler.compile_exact_prop_search(label, [flt], limit=limit)
+            rows = self.client.execute_compiled(probe).rows
+        except Exception:  # noqa: BLE001 - a failed probe must never fail the operator
+            return None
+        return [(r["domain_id"], str(r["element_id"])) for r in rows]
+
+    def _resolve_entity_ref(self, ref: EntityRef, notes: list[str]) -> EntityRef | None:
+        """Map a model-written EntityRef onto a real node, or None if it names none.
+
+        Observations print ids as `Label#Q123`; models often copy only `Q123`, or invent an
+        id and keep the right `canonical_name`. Tried in order: the id as given, the id with
+        its `Label#` prefix restored, then a unique node with that name.
+        """
+        try:
+            label = self.registry.resolve_label(ref.label)
+        except SchemaRepairError:
+            return None
+        did_prop = self.compiler.domain_id_prop
+        raw = str(ref.domain_id)
+        candidates: list[DomainId] = [ref.domain_id]
+        if not raw.startswith(f"{label}#"):
+            candidates.append(f"{label}#{raw}")
+        if isinstance(ref.domain_id, str) and raw.isdigit():
+            candidates.append(int(raw))
+        for cand in candidates:
+            hits = self._find_node_ids(label, PropertyFilter(prop=did_prop, value=cand), limit=1)
+            if hits is None:
+                return ref  # cannot check: leave the ref untouched
+            if hits:
+                did, eid = hits[0]
+                if cand == ref.domain_id and label == ref.label:
+                    return ref
+                notes.append(
+                    f"[ENTITY_REF_REPAIR] {ref.label} id {ref.domain_id!r} read as {did!r} "
+                    "(copy ids exactly as observations print them)."
+                )
+                return ref.model_copy(
+                    update={"label": label, "domain_id": did, "element_id": eid}
+                )
+        name = (ref.canonical_name or "").strip()
+        if name and self.registry.label_has_property(label, "name") is not False:
+            hits = self._find_node_ids(label, PropertyFilter(prop="name", value=name), limit=2)
+            if hits is not None and len(hits) == 1:
+                did, eid = hits[0]
+                notes.append(
+                    f"[ENTITY_REF_REPAIR] {ref.label} id {ref.domain_id!r} does not exist; "
+                    f"resolved by name {name!r} to {did!r}."
+                )
+                return ref.model_copy(
+                    update={"label": label, "domain_id": did, "element_id": eid}
+                )
+        return None
+
+    def _canonicalize_entity_refs(self, parsed: BaseModel) -> tuple[BaseModel, tuple[str, ...]]:
+        """Resolve every EntityRef in an operator call before it runs (see `_resolve_entity_ref`).
+
+        An unresolvable ref next to a handle is dropped in favour of the handle; one that is the
+        call's only source raises, so the agent sees an error instead of a silent empty pool.
+        AGGREGATE_PROJECT keeps unresolvable refs for its own name-filter repair.
+        """
+        notes: list[str] = []
+
+        def required(ref: EntityRef, fallback: str | None, what: str) -> EntityRef | None:
+            fixed = self._resolve_entity_ref(ref, notes)
+            if fixed is not None:
+                return fixed
+            if fallback is None:
+                raise _EntityRefNotFoundError(
+                    f"{what} {ref.label} id {ref.domain_id!r} "
+                    f"(name {ref.canonical_name!r}) matches no node."
+                )
+            notes.append(
+                f"[ENTITY_REF_REPAIR] {ref.label} id {ref.domain_id!r} matches no node; "
+                f"used handle {fallback!r} instead."
+            )
+            return None
+
+        if isinstance(parsed, TypedExpandInput | CheckAbsenceInput):
+            update: dict[str, Any] = {}
+            if parsed.source_entity_ref is not None:
+                fixed = required(parsed.source_entity_ref, parsed.source_handle, "source")
+                if fixed != parsed.source_entity_ref:
+                    update["source_entity_ref"] = fixed
+            if isinstance(parsed, CheckAbsenceInput) and parsed.forbidden_target_entity_ref:
+                fixed_t = self._resolve_entity_ref(parsed.forbidden_target_entity_ref, notes)
+                if fixed_t is not None and fixed_t != parsed.forbidden_target_entity_ref:
+                    update["forbidden_target_entity_ref"] = fixed_t
+            return (parsed.model_copy(update=update) if update else parsed), tuple(notes)
+
+        if isinstance(parsed, PatternIntersectInput):
+            constraints = []
+            for c in parsed.constraints:
+                if c.anchor_entity_ref is not None:
+                    fixed = required(c.anchor_entity_ref, c.anchor_handle, "anchor")
+                    if fixed != c.anchor_entity_ref:
+                        c = c.model_copy(update={"anchor_entity_ref": fixed})
+                constraints.append(c)
+            if notes:
+                parsed = parsed.model_copy(update={"constraints": tuple(constraints)})
+            return parsed, tuple(notes)
+
+        if isinstance(parsed, AggregateProjectInput):
+            update = {}
+            if parsed.root_entity_ref is not None:
+                fixed = self._resolve_entity_ref(parsed.root_entity_ref, notes)
+                if fixed is not None and fixed != parsed.root_entity_ref:
+                    update["root_entity_ref"] = fixed
+            hops = []
+            for hop in parsed.hops:
+                if hop.dst_entity_ref is not None:
+                    fixed = self._resolve_entity_ref(hop.dst_entity_ref, notes)
+                    if fixed is not None and fixed != hop.dst_entity_ref:
+                        hop = hop.model_copy(update={"dst_entity_ref": fixed})
+                hops.append(hop)
+            if notes:
+                update["hops"] = tuple(hops)
+            return (parsed.model_copy(update=update) if update else parsed), tuple(notes)
+
+        if isinstance(parsed, InspectNodesInput) and parsed.entity_refs:
+            refs = tuple(
+                self._resolve_entity_ref(r, notes) or r for r in parsed.entity_refs
+            )
+            if notes:
+                parsed = parsed.model_copy(update={"entity_refs": refs})
+            return parsed, tuple(notes)
+
+        return parsed, ()
+
     def _ref_as_filter(
         self, ref: EntityRef, var: str, notes: list[str]
     ) -> tuple[PropertyFilter, ...]:
@@ -2088,30 +2327,293 @@ class OperatorExecutor:
         )
         return spec.model_copy(update=update), (note,)
 
-    def _zero_row_diagnosis(self, spec: AggregatePlanSpec) -> tuple[str, ...]:
-        """For a 0-row table, name each equality filter that matches no node of its label and
-        the labels that do carry that value, so the agent can fix the single call."""
-        targets: list[tuple[str, PropertyFilter]] = [
-            (spec.root_label, f) for f in spec.root_filters if f.op == "="
-        ]
-        for hop in spec.hops:
-            if hop.dst_label:
-                targets.extend((hop.dst_label, f) for f in hop.dst_filters if f.op == "=")
+    def _repair_schema_misuse(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """Attribute hops, relationship-named filters and `var.prop` agg_props (ast_repair)."""
         notes: list[str] = []
-        for label, flt in targets[: self._MAX_FILTER_PROBES]:
-            if self._value_exists(label, flt) is not False:
+        for step in (fold_attribute_hops, relationship_filters_to_hops):
+            spec, step_notes = step(spec, self.registry)
+            notes.extend(step_notes)
+        spec, agg_notes = split_qualified_agg_prop(spec)
+        notes.extend(agg_notes)
+        return spec, tuple(notes)
+
+    @staticmethod
+    def _rename_colliding_rel_vars(
+        spec: AggregatePlanSpec,
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """A rel_var equal to a node variable (`-[target1]->(target1)`) is a Cypher type error;
+        give such relationships fresh names."""
+        node_vars = {spec.root_var} | {h.src_var for h in spec.hops} | {
+            h.dst_var for h in spec.hops
+        }
+        taken = set(node_vars)
+        notes: list[str] = []
+        hops = []
+        for idx, hop in enumerate(spec.hops):
+            if hop.rel_var in taken:
+                fresh = f"r{idx}"
+                n = idx
+                while fresh in taken:
+                    n += 1
+                    fresh = f"r{n}"
+                notes.append(
+                    f"[AST_REPAIR] rel_var {hop.rel_var!r} reuses a variable name; "
+                    f"renamed to {fresh!r}."
+                )
+                hop = hop.model_copy(update={"rel_var": fresh})
+            taken.add(hop.rel_var)
+            hops.append(hop)
+        if not notes:
+            return spec, ()
+        return spec.model_copy(update={"hops": tuple(hops)}), tuple(notes)
+
+    def _move_root_filters_to_hops(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """A root equality whose value no root node has, but which names the destination of
+        exactly one hop, belongs on that hop (e.g. root `TerroristAttack.name = 'shotgun'`
+        beside a hop to Weapon)."""
+        notes: list[str] = []
+        keep_root: list[PropertyFilter] = []
+        hops = list(spec.hops)
+        probes = 0
+        for f in spec.root_filters:
+            if (
+                f.op != "="
+                or f.is_date
+                or not isinstance(f.value, str)
+                or probes >= self._MAX_FILTER_PROBES
+            ):
+                keep_root.append(f)
                 continue
-            elsewhere = [
-                other
-                for other in self.registry.labels
-                if other != label and self._value_exists(other, flt)
-            ]
-            where = f" (found on: {', '.join(elsewhere)})" if elsewhere else " (no node has it)"
+            probes += 1
+            if self._value_exists(spec.root_label, f) is not False:
+                keep_root.append(f)
+                continue
+            matches: list[tuple[int, PropertyFilter]] = []
+            for idx, hop in enumerate(hops):
+                if not hop.dst_label or hop.dst_label == spec.root_label:
+                    continue
+                prop = f.prop if self.registry.label_has_property(hop.dst_label, f.prop) else (
+                    "name"
+                )
+                moved = PropertyFilter(prop=prop, op="=", value=f.value)
+                if probes < self._MAX_FILTER_PROBES * 2 and self._value_exists(
+                    hop.dst_label, moved
+                ):
+                    matches.append((idx, moved))
+                probes += 1
+            if len(matches) != 1:
+                keep_root.append(f)
+                continue
+            idx, moved = matches[0]
+            hop = hops[idx]
+            same_prop = [g for g in hop.dst_filters if g.op == "=" and g.prop == moved.prop]
+            if any(g.value == moved.value for g in same_prop):
+                notes.append(
+                    f"[FILTER_REPAIR] {spec.root_label}.{f.prop} = {f.value!r} matches no "
+                    f"{spec.root_label}; it names the {hop.dst_label} on hop {hop.dst_var}, "
+                    "which already has it; removed from the root."
+                )
+                continue
+            if same_prop:
+                keep_root.append(f)
+                continue
+            hops[idx] = hop.model_copy(update={"dst_filters": (*hop.dst_filters, moved)})
             notes.append(
-                f"[ZERO_ROW_DIAGNOSIS] {label}.{flt.prop} = {flt.value!r} matches no "
-                f"{label} node{where}."
+                f"[FILTER_REPAIR] {spec.root_label}.{f.prop} = {f.value!r} matches no "
+                f"{spec.root_label}; it names a {hop.dst_label}, so it was moved to hop "
+                f"{hop.dst_var} as {hop.dst_var}.{moved.prop}."
             )
+        if not notes:
+            return spec, ()
+        return (
+            spec.model_copy(update={"root_filters": tuple(keep_root), "hops": tuple(hops)}),
+            tuple(notes),
+        )
+
+    @staticmethod
+    def _value_filter_slots(spec: AggregatePlanSpec) -> list[tuple[int, str, PropertyFilter]]:
+        """(hop index or -1 for the root, node label, filter) for each node `=`/IN filter."""
+        slots: list[tuple[int, str, PropertyFilter]] = [
+            (-1, spec.root_label, f) for f in spec.root_filters if f.op in ("=", "IN")
+        ]
+        for idx, hop in enumerate(spec.hops):
+            if hop.dst_label:
+                slots.extend(
+                    (idx, hop.dst_label, f) for f in hop.dst_filters if f.op in ("=", "IN")
+                )
+        return slots
+
+    def _missing_values(self, label: str, flt: PropertyFilter) -> list[Any]:
+        """Values of an `=`/IN filter that no `label` node has (unknown probes count as found)."""
+        values = flt.value if flt.op == "IN" and isinstance(flt.value, list) else [flt.value]
+        return [
+            v
+            for v in values
+            if self._value_exists(label, flt.model_copy(update={"op": "=", "value": v}))
+            is False
+        ]
+
+    def _repair_phantom_values(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """Replace a string filter value no node has by its unique existing spelling variant
+        (plural/singular, case): 'bullets' -> 'bullet', 'Semi-Automatic Pistol' -> '...'."""
+        notes: list[str] = []
+        root_filters = list(spec.root_filters)
+        hops = list(spec.hops)
+        probes = 0
+        for slot, label, flt in self._value_filter_slots(spec):
+            if flt.is_date or probes >= self._MAX_FILTER_PROBES * 3:
+                continue
+            values = flt.value if flt.op == "IN" and isinstance(flt.value, list) else [flt.value]
+            new_values = list(values)
+            for i, v in enumerate(values):
+                if not isinstance(v, str):
+                    continue
+                probes += 1
+                one = flt.model_copy(update={"op": "=", "value": v})
+                if self._value_exists(label, one) is not False:
+                    continue
+                for variant in _value_variants(v):
+                    probes += 1
+                    if self._value_exists(label, one.model_copy(update={"value": variant})):
+                        new_values[i] = variant
+                        notes.append(
+                            f"[VALUE_REPAIR] no {label} has {flt.prop} = {v!r}; "
+                            f"used the existing {variant!r}."
+                        )
+                        break
+            if new_values == values:
+                continue
+            fixed = flt.model_copy(
+                update={"value": new_values if flt.op == "IN" else new_values[0]}
+            )
+            if slot < 0:
+                root_filters = [fixed if f is flt else f for f in root_filters]
+            else:
+                hop = hops[slot]
+                hops[slot] = hop.model_copy(update={
+                    "dst_filters": tuple(fixed if f is flt else f for f in hop.dst_filters)
+                })
+        if not notes:
+            return spec, ()
+        return (
+            spec.model_copy(update={"root_filters": tuple(root_filters), "hops": tuple(hops)}),
+            tuple(notes),
+        )
+
+    def _closest_names(self, label: str, value: Any, *, k: int = 3) -> list[str]:
+        """Up to k names of `label` nodes that fulltext-match `value` (suggestions only)."""
+        if not isinstance(value, str) or not value.strip():
+            return []
+        try:
+            compiled = self.compiler.compile_fulltext_search(
+                value, channel="identity", labels=[label], limit=k
+            )
+            eids = [str(r["element_id"]) for r in self.client.execute_compiled(compiled).rows]
+            hyd, _ = self._hydrate_map(eids)
+        except Exception:  # noqa: BLE001 - suggestions are best-effort
+            return []
+        names = []
+        for eid in eids:
+            props = hyd.get(eid, {})
+            props = props.get("props", props) if isinstance(props, dict) else {}
+            name = props.get("name") if isinstance(props, dict) else None
+            if isinstance(name, str) and name not in names:
+                names.append(name)
+        return names
+
+    def _zero_row_diagnosis(self, spec: AggregatePlanSpec) -> tuple[str, ...]:
+        """For an empty result, name each filter value that matches no node of its label, the
+        labels that do carry it, and the closest existing names."""
+        notes: list[str] = []
+        for _, label, flt in self._value_filter_slots(spec)[: self._MAX_FILTER_PROBES]:
+            for value in self._missing_values(label, flt):
+                probe = flt.model_copy(update={"op": "=", "value": value})
+                elsewhere = [
+                    other
+                    for other in self.registry.labels
+                    if other != label and self._value_exists(other, probe)
+                ]
+                if elsewhere:
+                    where = f" (found on: {', '.join(elsewhere)})"
+                else:
+                    close = self._closest_names(label, value)
+                    where = (
+                        f" (no node has it; closest {label} names: {close!r})"
+                        if close
+                        else " (no node has it)"
+                    )
+                notes.append(
+                    f"[ZERO_ROW_DIAGNOSIS] {label}.{flt.prop} = {value!r} matches no "
+                    f"{label} node{where}."
+                )
         return tuple(notes)
+
+    _MAX_RELAXATIONS = 6
+
+    def _conflict_diagnosis(self, spec: AggregatePlanSpec) -> tuple[str, ...]:
+        """All filter values exist but the conjunction is empty: drop one constraint at a time
+        and report those whose removal yields rows. The agent learns which constraint (wrong
+        node, relationship or direction) to re-read instead of declaring the answer empty."""
+        did = self.compiler.domain_id_prop
+        base = spec.model_copy(update={
+            "agg_fn": None, "agg_var": None, "agg_prop": None, "group_by": (),
+            "having_filters": (), "sort_by": None, "unwind_prop": None,
+            "chained_aggregations": False, "target_var": spec.root_var,
+            "return_fields": (f"{spec.root_var}.{did}",), "limit": 1,
+        })
+        candidates: list[tuple[str, AggregatePlanSpec]] = []
+        for f in spec.root_filters:
+            candidates.append((
+                f"{spec.root_var}.{f.prop} {f.op} {f.value!r}",
+                base.model_copy(update={
+                    "root_filters": tuple(g for g in spec.root_filters if g is not f)
+                }),
+            ))
+        used_as_src = {h.src_var for h in spec.hops}
+        for idx, hop in enumerate(spec.hops):
+            for attr in ("dst_filters", "edge_filters"):
+                for f in getattr(hop, attr):
+                    new_hop = hop.model_copy(update={
+                        attr: tuple(g for g in getattr(hop, attr) if g is not f)
+                    })
+                    var = hop.dst_var if attr == "dst_filters" else hop.rel_var
+                    candidates.append((
+                        f"{var}.{f.prop} {f.op} {f.value!r}",
+                        base.model_copy(update={
+                            "hops": (*spec.hops[:idx], new_hop, *spec.hops[idx + 1:])
+                        }),
+                    ))
+            if hop.dst_var not in used_as_src and hop.dst_var != spec.root_var:
+                candidates.append((
+                    f"the hop ({hop.src_var})-[:{hop.rel_type}]-(:{hop.dst_label})",
+                    base.model_copy(update={
+                        "hops": (*spec.hops[:idx], *spec.hops[idx + 1:])
+                    }),
+                ))
+        culprits: list[str] = []
+        for desc, relaxed in candidates[: self._MAX_RELAXATIONS]:
+            try:
+                rows = self.client.execute_compiled(
+                    self.compiler.compile_aggregate_project(relaxed)
+                ).rows
+            except Exception:  # noqa: BLE001 - a failed relaxation is simply not reported
+                continue
+            if rows:
+                culprits.append(desc)
+        if not culprits:
+            return ()
+        return (
+            "[CONFLICT_DIAGNOSIS] every filter value exists, but together they match nothing. "
+            f"Dropping any one of these makes the query non-empty: {'; '.join(culprits)}. "
+            "Re-read the question: one of them is likely on the wrong node, relationship or "
+            "direction; fix it rather than declaring the answer empty.",
+        )
 
     def _exec_aggregate_project(
         self,
@@ -2130,8 +2632,24 @@ class OperatorExecutor:
             )
         elif args.source_handle is not None:
             pool = workspace.get_pool(args.source_handle)
-            parent_handles = (args.source_handle,)
-            source_eids = pool.element_ids()
+            root_label = (
+                args.plan_spec.root_label if args.plan_spec is not None else args.root_label
+            )
+            try:
+                norm_root = self.registry.resolve_label(root_label) if root_label else None
+            except SchemaRepairError:
+                norm_root = None
+            if norm_root and pool.labels_present and norm_root not in pool.labels_present:
+                # A pool of e.g. Weapons cannot seed a TerroristAttack root; seeding it anyway
+                # returns 0 rows. The AST's own filters say which roots are meant.
+                handle_notes = (
+                    f"source_handle {args.source_handle!r} holds "
+                    f"{list(pool.labels_present)} nodes, not {norm_root}; it was ignored "
+                    "and the AST's filters define the rows.",
+                )
+            else:
+                parent_handles = (args.source_handle,)
+                source_eids = pool.element_ids()
 
         if args.plan_spec is not None:
             spec = args.plan_spec
@@ -2168,17 +2686,53 @@ class OperatorExecutor:
                 bound_clause_ids=args.clause_ids,
             )
 
+        spec, schema_notes = self._repair_schema_misuse(spec)
+        spec, var_notes = self._rename_colliding_rel_vars(spec)
+        var_notes = (*schema_notes, *var_notes)
         spec, ref_notes = self._repair_entity_refs(spec)
         spec, filter_notes = self._resolve_duplicated_equalities(spec)
+        spec, move_notes = self._move_root_filters_to_hops(spec)
         spec, in_notes = self._merge_conflicting_equalities(spec)
         spec, dup_notes = self._merge_duplicate_hops(spec)
-        filter_notes = (*handle_notes, *ref_notes, *filter_notes, *in_notes, *dup_notes)
-        compiled = self.compiler.compile_aggregate_project(spec)
+        filter_notes = (
+            *handle_notes, *var_notes, *ref_notes, *filter_notes, *move_notes, *in_notes,
+            *dup_notes,
+        )
+        try:
+            compiled = self.compiler.compile_aggregate_project(spec)
+        except SchemaRepairError as exc:
+            rewritten = (
+                rewrite_degenerate_aggregation(spec, self.registry)
+                if exc.error_code == "DEGENERATE_AGGREGATION"
+                else None
+            )
+            if rewritten is None:
+                raise
+            spec, agg_notes = rewritten
+            filter_notes = (*filter_notes, *agg_notes)
+            compiled = self.compiler.compile_aggregate_project(spec)
         qres = self.client.execute_compiled(compiled)
         rows = tuple(dict(r) for r in qres.rows)
+        empty_certificate: dict[str, Any] | None = None
+        if _is_empty_result(spec, rows):
+            repaired, value_notes = self._repair_phantom_values(spec)
+            if value_notes:
+                r_compiled = self.compiler.compile_aggregate_project(repaired)
+                r_res = self.client.execute_compiled(r_compiled)
+                r_rows = tuple(dict(r) for r in r_res.rows)
+                if not _is_empty_result(repaired, r_rows):
+                    spec, compiled, qres, rows = repaired, r_compiled, r_res, r_rows
+                    filter_notes = (*filter_notes, *value_notes)
+        if _is_empty_result(spec, rows):
+            phantom_notes = self._zero_row_diagnosis(spec)
+            conflict_notes = () if phantom_notes else self._conflict_diagnosis(spec)
+            filter_notes = (*filter_notes, *phantom_notes, *conflict_notes)
+            empty_certificate = {
+                "certified": not phantom_notes,
+                "phantom_filters": list(phantom_notes),
+                "conflicts": list(conflict_notes),
+            }
         columns = tuple(rows[0].keys()) if rows else ()
-        if not rows:
-            filter_notes = (*filter_notes, *self._zero_row_diagnosis(spec))
 
         scalar_val: Any = None
         if len(rows) == 1 and len(columns) == 1:
@@ -2267,6 +2821,7 @@ class OperatorExecutor:
                 "scalar_value": scalar_val,
                 "compilation_mode": compiled.compilation_mode,
                 "psjs_fallback_mode": compiled.psjs_fallback_mode,
+                "empty_certificate": empty_certificate,
             },
             plan_spec=spec,
         )

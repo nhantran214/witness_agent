@@ -401,7 +401,15 @@ def test_empty_pattern_intersect_returns_per_anchor_degree_diagnostics() -> None
     )
     ws = Workspace(db_snapshot_id=hub.manifest.db_snapshot_id)
 
-    # Intersect rare_c (degree=1 -> item_0) with a non-existent anchor (degree=0).
+    # Intersect rare_c (degree=1 -> item_0) with an anchor search that found nothing
+    # (degree=0). A ref to a non-existent node is an error instead (ENTITY_REF_NOT_FOUND).
+    ghost = executor.execute(
+        OperatorName.ANCHOR_SEARCH,
+        {"mode": "exact_prop", "labels": ["Anchor"],
+         "prop_filters": [{"prop": "name", "op": "=", "value": "NoSuchAnchor"}]},
+        ws,
+    )
+    assert ghost.ok and ghost.output_handle is not None
     res = executor.execute(
         OperatorName.PATTERN_INTERSECT,
         {
@@ -414,12 +422,12 @@ def test_empty_pattern_intersect_returns_per_anchor_degree_diagnostics() -> None
                 },
                 {
                     "clause_id": "c_ghost",
-                    "anchor_entity_ref": {"label": "Anchor", "domain_id": "nonexistent_anchor"},
+                    "anchor_handle": ghost.output_handle,
                     "rel_type": "LINKED_TO",
                 },
             ],
         },
-        ws,
+        ghost.workspace,
     )
     assert res.ok is True
     assert res.total_matched == 0
@@ -428,6 +436,22 @@ def test_empty_pattern_intersect_returns_per_anchor_degree_diagnostics() -> None
     assert by_cid["c_rare"] == 1
     assert by_cid["c_ghost"] == 0
     assert "EMPTY_INTERSECTION_DIAGNOSTICS" in res.observation_text
+
+    missing = executor.execute(
+        OperatorName.PATTERN_INTERSECT,
+        {
+            "target_label": "Item",
+            "constraints": [
+                {"anchor_entity_ref": {"label": "Anchor", "domain_id": "rare_c"},
+                 "rel_type": "LINKED_TO"},
+                {"anchor_entity_ref": {"label": "Anchor", "domain_id": "nonexistent_anchor"},
+                 "rel_type": "LINKED_TO"},
+            ],
+        },
+        ws,
+    )
+    assert missing.ok is False
+    assert missing.error_code == "ENTITY_REF_NOT_FOUND"
 
 
 def test_disabled_operator_hidden_from_schema_and_rejected() -> None:
