@@ -1,0 +1,70 @@
+# Two-phase Neo4j 2026.10.2-community compose definition (KTD1, R3, R14).
+# - All ports bound exclusively to loopback 127.0.0.1.
+# - NEO4J_AUTH MUST come from environment; no default password is ever embedded.
+# - Both profiles run on a no-egress bridge network (IP masquerade disabled) with the
+#   serve profile using an engine-level read-only DB. `internal: true` is NOT used because
+#   Docker drops published ports on internal networks, making Bolt unreachable from the host.
+
+services:
+  neo4j-ingest:
+    build:
+      context: .
+      dockerfile: Dockerfile.neo4j-community
+    image: witness-lpg-neo4j:2026.10.2-community
+    container_name: kg-neo4j
+    profiles: ["ingest"]
+    stop_grace_period: 60s
+    ports:
+      - "127.0.0.1:${NEO4J_HTTP_PORT:-7474}:7474"
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-7687}:7687"
+    environment:
+      NEO4J_AUTH: "${NEO4J_AUTH:?NEO4J_AUTH environment variable is required}"
+      NEO4J_server_memory_heap_initial__size: "${NEO4J_HEAP_SIZE:-2G}"
+      NEO4J_server_memory_heap_max__size: "${NEO4J_HEAP_SIZE:-2G}"
+      NEO4J_server_memory_pagecache_size: "${NEO4J_PAGECACHE_SIZE:-2G}"
+      NEO4J_dbms_security_allow__csv__import__from__file__urls: "false"
+      NEO4J_db_transaction_timeout: "${NEO4J_INGEST_TX_TIMEOUT:-300s}"
+    volumes:
+      - "neo4j_graph_data:/data"
+      - "${NEO4J_IMPORT_DIR:-/tmp/witness_rag_empty_import}:/import:ro"
+    networks:
+      - kg_internal_net
+
+  neo4j-serve:
+    build:
+      context: .
+      dockerfile: Dockerfile.neo4j-community
+    image: witness-lpg-neo4j:2026.10.2-community
+    container_name: kg-neo4j
+    profiles: ["serve"]
+    stop_grace_period: 60s
+    ports:
+      - "127.0.0.1:${NEO4J_HTTP_PORT:-7474}:7474"
+      - "127.0.0.1:${NEO4J_BOLT_PORT:-7687}:7687"
+    environment:
+      NEO4J_AUTH: "${NEO4J_AUTH:?NEO4J_AUTH environment variable is required}"
+      NEO4J_server_databases_read__only: "neo4j"
+      NEO4J_server_memory_heap_initial__size: "${NEO4J_HEAP_SIZE:-2G}"
+      NEO4J_server_memory_heap_max__size: "${NEO4J_HEAP_SIZE:-2G}"
+      NEO4J_server_memory_pagecache_size: "${NEO4J_PAGECACHE_SIZE:-2G}"
+      NEO4J_db_transaction_timeout: "${NEO4J_TX_TIMEOUT:-15s}"
+      NEO4J_db_memory_transaction_total_max: "${NEO4J_TX_TOTAL_MEM_MAX:-2G}"
+      NEO4J_db_memory_transaction_max: "${NEO4J_TX_SINGLE_MEM_MAX:-512M}"
+      NEO4J_dbms_security_allow__csv__import__from__file__urls: "false"
+    volumes:
+      - "neo4j_graph_data:/data"
+    networks:
+      - kg_internal_net
+
+volumes:
+  neo4j_graph_data:
+    external: true
+    name: "${NEO4J_VOLUME_NAME:?NEO4J_VOLUME_NAME is required}"
+
+networks:
+  kg_internal_net:
+    driver: bridge
+    driver_opts:
+      # No NAT for outbound traffic -> container has no route to the internet, while
+      # loopback-published ports (127.0.0.1:7474/7687) remain reachable from the host.
+      com.docker.network.bridge.enable_ip_masquerade: "false"

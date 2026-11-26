@@ -1,0 +1,49 @@
+# Early 100-query Feasibility Gate configuration (U6, KTD6, KTD7).
+# Uses strictly development/validation splits ONLY (zero held-out test graph leakage):
+#   - 50 STaRK-PRIME val queries (RANKED_ENTITIES / Regime B)
+#   - 50 CypherBench dev terrorist_attack queries (EXACT_TABLE / Regime A)
+
+experiment_name: "feasibility_100q"
+model_profile: "qwen3_14b_awq"
+models_config_path: "configs/models.yaml"
+n_trajectories: 1
+seed: 42
+max_steps: 10
+max_verifier_rejections: 2
+max_plan_revisions: 2
+max_parse_retries: 2
+max_nodes_touched: 5000
+# Cumulative over all turns of one query. Each turn resends tools + system prompt (~10k
+# tokens, prefix-cached by vLLM), so 10 steps need >100k; 32k ended runs after ~3 turns.
+max_total_tokens: 160000
+# PLAN_CLAUSES: decompose each question into HARD/SOFT clauses with one LLM call.
+clause_planning: "llm"
+# EXACT_TABLE: first tool turn is constrained to one AGGREGATE_PROJECT (whole question as one AST).
+regime_a_compile_first: true
+cache_mode: "read_write"
+witness_rerank_mode: "deterministic"
+
+gates:
+  min_tool_parse_rate: 0.98
+  require_zero_oom: true
+  require_minimality_pass_rate: 1.0
+
+splits:
+  - name: "stark_prime_val"
+    benchmark: "stark"
+    dataset: "prime"
+    split: "val"
+    graph_profile: "stark_prime"
+    output_mode: "RANKED_ENTITIES"
+    num_queries: 50
+    qa_path: "data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime"
+    artifacts_dir: "artifacts/stark_prime"
+  - name: "cypherbench_terrorist_attack_dev"
+    benchmark: "cypherbench"
+    dataset: "terrorist_attack"
+    split: "dev"
+    graph_profile: "cypherbench_terrorist_attack"
+    output_mode: "EXACT_TABLE"
+    num_queries: 50
+    qa_path: "data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json"
+    artifacts_dir: "artifacts/cypherbench_terrorist_attack"

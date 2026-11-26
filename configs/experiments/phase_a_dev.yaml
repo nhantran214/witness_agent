@@ -1,0 +1,41 @@
+# Phase A (algorithm development) on the local model, dev/val data only (KTD7).
+# Every method on a split shares graph, vector index, LLM endpoint, step budget and scoring.
+experiment_name: "phase_a_dev"
+model_profile: "qwen3_14b_awq"
+models_config_path: "configs/models.yaml"
+methods: ["witness_agent", "hybrid_rag", "freeform_cypher", "ark_style_agent"]
+seed: 42
+n_trajectories: 1
+max_steps: 10
+max_verifier_rejections: 2
+max_plan_revisions: 2
+max_parse_retries: 2
+max_nodes_touched: 5000
+# Cumulative over all turns of one query. Each turn resends tools + system prompt (~10k
+# tokens, prefix-cached by vLLM), so 10 steps need >100k; 32k ended runs after ~3 turns.
+max_total_tokens: 160000
+# PLAN_CLAUSES: decompose each question into HARD/SOFT clauses with one LLM call.
+clause_planning: "llm"
+# EXACT_TABLE: first tool turn is constrained to one AGGREGATE_PROJECT (whole question as one AST).
+regime_a_compile_first: true
+cache_mode: "read_write"
+cache_db_path: "artifacts/cache/phase_a.sqlite"
+run_dir: "artifacts/runs/phase_a_dev"
+vllm_bin: ".venv-vllm/bin/vllm"
+splits:
+  - name: "stark_prime_val"
+    benchmark: "stark"
+    dataset: "prime"
+    split: "val"
+    graph_profile: "stark_prime"
+    num_queries: 100
+    qa_path: "data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime"
+    artifacts_dir: "artifacts/stark_prime"
+  - name: "cypherbench_terrorist_attack_dev"
+    benchmark: "cypherbench"
+    dataset: "terrorist_attack"
+    split: "dev"
+    graph_profile: "cypherbench_terrorist_attack"
+    num_queries: 100
+    qa_path: "data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json"
+    artifacts_dir: "artifacts/cypherbench_terrorist_attack"

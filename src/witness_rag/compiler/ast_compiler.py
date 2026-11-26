@@ -1,0 +1,1140 @@
+"""Reciprocity-safe AST-to-Cypher compiler with Soft-Hard PATTERN_INTERSECT and PSJS (KTD4, U3).
+
+Zero LLM string interpolation: all literal values bind strictly to `$p_i` parameters, while all
+labels, relationship types, and property keys are validated through SchemaSymbolRegistry.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from witness_rag.compiler.sandbox import escape_lucene_query
+from witness_rag.contracts.clauses import DomainId, EntityRef
+from witness_rag.neo4j.schema_registry import (
+    DirectionDecision,
+    SchemaSymbolRegistry,
+    escape_cypher_identifier,
+)
+
+FilterOp = Literal[
+    "=",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "IN",
+    "CONTAINS",
+    "STARTS_WITH",
+    "ENDS_WITH",
+    "IS_NULL",
+    "IS_NOT_NULL",
+    "ANY_IN_LIST",
+]
+# Common spellings models emit for the canonical operators.
+_FILTER_OP_ALIASES = {"<>": "!=", "==": "=", "STARTSWITH": "STARTS_WITH",
+                      "ENDSWITH": "ENDS_WITH"}
+# Cypher spelling of each comparison operator (Neo4j rejects `!=`).
+_CYPHER_COMPARISON = {"!=": "<>"}
+
+DirectionArg = Literal["AUTO", "OUT", "IN", "BOTH"]
+AggFn = Literal["COUNT", "COUNT_DISTINCT", "AVG", "SUM", "MIN", "MAX", "COLLECT"]
+
+
+class PropertyFilter(BaseModel):
+    """Typed parameterized property predicate."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    prop: str = Field(min_length=1)
+    op: FilterOp = "="
+    value: Any = None
+    is_date: bool = False
+
+    @field_validator("op", mode="before")
+    @classmethod
+    def _normalize_op_alias(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            v = v.strip().upper().replace(" ", "_")
+            return _FILTER_OP_ALIASES.get(v, v)
+        return v
+
+
+class IntersectionConstraint(BaseModel):
+    """Single anchor constraint for PATTERN_INTERSECT (EntityRef or PoolHandle IDs)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    clause_id: str | None = None
+    anchor_entity_ref: EntityRef | None = None
+    anchor_element_ids: tuple[str, ...] = Field(default=())
+    anchor_domain_ids: tuple[DomainId, ...] = Field(default=())
+    anchor_label: str | None = None
+    rel_type: str = Field(min_length=1)
+    direction: DirectionArg = "AUTO"
+    edge_filters: tuple[PropertyFilter, ...] = Field(default=())
+    anchor_degree: int | None = Field(default=None, ge=0)
+
+
+class TraversalHopSpec(BaseModel):
+    """Single hop in a Regime A PSJS single-query AST plan."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    src_var: str = Field(min_length=1)
+    rel_var: str = Field(min_length=1)
+    dst_var: str = Field(min_length=1)
+    rel_type: str = Field(min_length=1)
+    direction: DirectionArg = "AUTO"
+    src_label: str | None = None
+    dst_label: str | None = None
+    optional: bool = False
+    edge_filters: tuple[PropertyFilter, ...] = Field(default=())
+    dst_filters: tuple[PropertyFilter, ...] = Field(default=())
+    dst_entity_ref: EntityRef | None = None
+
+
+class AbsenceConstraintSpec(BaseModel):
+    """Negation (`NOT EXISTS`) clause attached to a Regime A PSJS AST plan."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    clause_id: str | None = None
+    src_var: str = Field(min_length=1)
+    forbidden_rel: str = Field(min_length=1)
+    direction: DirectionArg = "AUTO"
+    src_label: str | None = None
+    forbidden_target_label: str | None = None
+    forbidden_target_entity_ref: EntityRef | None = None
+    forbidden_target_element_ids: tuple[str, ...] = Field(default=())
+    edge_filters: tuple[PropertyFilter, ...] = Field(default=())
+
+
+class AggregatePlanSpec(BaseModel):
+    """Structured Regime A / AGGREGATE_PROJECT AST specification for PSJS-safe compilation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    root_var: str = "n0"
+    root_label: str = Field(min_length=1)
+    root_entity_ref: EntityRef | None = None
+    root_element_ids: tuple[str, ...] = Field(default=())
+    root_filters: tuple[PropertyFilter, ...] = Field(default=())
+    hops: tuple[TraversalHopSpec, ...] = Field(default=())
+    absence_constraints: tuple[AbsenceConstraintSpec, ...] = Field(default=())
+    target_var: str = "n0"
+    unwind_prop: str | None = None
+    group_by: tuple[str, ...] = Field(default=())
+    agg_fn: AggFn | None = None
+    agg_var: str | None = None
+    agg_prop: str | None = None
+    agg_alias: str = "agg_value"
+    return_fields: tuple[str, ...] = Field(default=())
+    having_filters: tuple[PropertyFilter, ...] = Field(default=())
+    sort_by: str | None = None
+    sort_dir: Literal["ASC", "DESC"] = "DESC"
+    limit: int | None = Field(default=None, ge=1, le=5000)
+    distinct_entity: bool = True
+    is_union_plan: bool = False
+    chained_aggregations: bool = False
+    bound_clause_ids: tuple[str, ...] = Field(default=())
+
+
+def element_id_seed(var: str, label_part: str, p_eids: str) -> str:
+    """Seed `var` from an element-id list so the planner always uses NodeByElementIdSeek.
+
+    `MATCH (n) WHERE elementId(n) IN $list` is costed like any filter: on small graphs Neo4j
+    plans it as AllNodesScan + Filter (observed on 2026.10.2), which the sandbox rejects.
+    Per-row equality after `UNWIND` is always planned as a seek, independent of graph size.
+    """
+    seed = f"{var}_seed_eid"
+    return f"UNWIND {p_eids} AS {seed} MATCH ({var}{label_part}) WHERE elementId({var}) = {seed}"
+
+
+def unique_ids(ids: Sequence[str]) -> list[str]:
+    """De-duplicate ids preserving order (UNWIND would otherwise duplicate rows)."""
+    return list(dict.fromkeys(ids))
+
+
+@dataclass(frozen=True)
+class CompiledQuery:
+    """Parameterized Cypher output plus storage-aware metadata for executor & verifier."""
+
+    cypher: str
+    params: dict[str, Any]
+    compilation_mode: Literal["ONLINE", "REGIME_A_PSJS", "REGIME_A_FALLBACK"]
+    reciprocity_applied: bool = False
+    symmetry_breaking_applied: bool = False
+    needs_reverse_probe: bool = False
+    reverse_cypher: str | None = None
+    psjs_fallback_mode: bool = False
+    soft_relaxation_used: bool = False
+    uses_distinct: bool = False
+    warnings: tuple[str, ...] = ()
+    active_entity_refs: tuple[EntityRef, ...] = ()
+    active_rel_types: tuple[str, ...] = ()
+    bound_clause_ids: tuple[str, ...] = ()
+    active_label_pairs: tuple[tuple[str, str], ...] = ()
+    has_negation: bool = False
+    has_aggregation: bool = False
+    has_attribute_filter: bool = False
+
+
+class _ParamBuilder:
+    """Deterministic parameter allocator ensuring zero literal interpolation."""
+
+    def __init__(self) -> None:
+        self._params: dict[str, Any] = {}
+        self._idx = 0
+
+    def add(self, value: Any) -> str:
+        name = f"p_{self._idx}"
+        self._idx += 1
+        self._params[name] = value
+        return f"${name}"
+
+    @property
+    def params(self) -> dict[str, Any]:
+        return dict(self._params)
+
+
+def _format_rel_pattern(
+    rel_var: str,
+    rel_type: str,
+    direction: Literal["OUT", "IN", "BOTH"],
+    *,
+    max_hops: int = 1,
+) -> str:
+    esc_rel = escape_cypher_identifier(rel_type)
+    hop_suffix = f"*1..{max_hops}" if max_hops > 1 else ""
+    var_part = rel_var if max_hops == 1 else ""
+    inner = f"[{var_part}:{esc_rel}{hop_suffix}]"
+    if direction == "OUT":
+        return f"-{inner}->"
+    if direction == "IN":
+        return f"<-{inner}-"
+    return f"-{inner}-"
+
+
+class AstCypherCompiler:
+    """Reciprocity-safe, PSJS-aware parameterized AST-to-Cypher compiler (KTD4, Theorem 1)."""
+
+    def __init__(
+        self,
+        registry: SchemaSymbolRegistry,
+        *,
+        fulltext_syntax: Literal["procedure", "cypher25_search"] = "procedure",
+    ) -> None:
+        self.registry = registry
+        self.fulltext_syntax = fulltext_syntax
+
+    @property
+    def domain_id_prop(self) -> str:
+        return self.registry.domain_id_property
+
+    def _compile_filter(
+        self,
+        var: str,
+        flt: PropertyFilter,
+        pb: _ParamBuilder,
+        *,
+        label: str | None = None,
+        rel_type: str | None = None,
+    ) -> str:
+        prop_name = self.registry.resolve_property(flt.prop, label=label, rel_type=rel_type)
+        lhs = f"{var}.{escape_cypher_identifier(prop_name)}"
+        if flt.op == "IS_NULL":
+            return f"{lhs} IS NULL"
+        if flt.op == "IS_NOT_NULL":
+            return f"{lhs} IS NOT NULL"
+        pval = pb.add(flt.value)
+        rhs = f"date({pval})" if flt.is_date else pval
+        if flt.op == "CONTAINS":
+            return f"toLower(toString({lhs})) CONTAINS toLower({pval})"
+        if flt.op == "STARTS_WITH":
+            return f"toLower(toString({lhs})) STARTS WITH toLower({pval})"
+        if flt.op == "ENDS_WITH":
+            return f"toLower(toString({lhs})) ENDS WITH toLower({pval})"
+        if flt.op == "ANY_IN_LIST":
+            return f"ANY(x IN {lhs} WHERE x IN {pval})"
+        if flt.op == "IN":
+            return f"{lhs} IN {pval}"
+        return f"{lhs} {_CYPHER_COMPARISON.get(flt.op, flt.op)} {rhs}"
+
+    def compile_node_hydrate_by_element_ids(
+        self,
+        element_ids: Sequence[str],
+        *,
+        fields: Sequence[str] | None = None,
+    ) -> CompiledQuery:
+        """Hydrate nodes strictly via NodeByElementIdSeek (NEVER AllNodesScan) (KTD2)."""
+        pb = _ParamBuilder()
+        p_eids = pb.add(unique_ids(element_ids))
+        did_col = escape_cypher_identifier(self.domain_id_prop)
+        if fields:
+            valid_fields = [self.registry.resolve_property(f) for f in fields]
+            proj = ", ".join(
+                f"{escape_cypher_identifier(f)}: n.{escape_cypher_identifier(f)}"
+                for f in valid_fields
+            )
+            props_expr = f"{{{proj}}}"
+        else:
+            props_expr = "properties(n)"
+        cypher = (
+            f"{element_id_seed('n', '', p_eids)} "
+            f"RETURN elementId(n) AS element_id, n.{did_col} AS domain_id, "
+            f"labels(n) AS labels, {props_expr} AS props"
+        )
+        return CompiledQuery(
+            cypher=cypher,
+            params=pb.params,
+            compilation_mode="ONLINE",
+        )
+
+    def compile_fulltext_search(
+        self,
+        query_text: str,
+        *,
+        channel: Literal["identity", "context"] = "identity",
+        labels: Sequence[str] | None = None,
+        prop_filters: Sequence[PropertyFilter] = (),
+        limit: int = 25,
+    ) -> CompiledQuery:
+        """Compile Lucene-escaped fulltext search on ft_identity or ft_context (AE5)."""
+        pb = _ParamBuilder()
+        escaped_q = escape_lucene_query(query_text)
+        p_query = pb.add(escaped_q)
+        p_limit = pb.add(max(1, int(limit)))
+        index_name = "ft_identity" if channel == "identity" else "ft_context"
+        did_col = escape_cypher_identifier(self.domain_id_prop)
+
+        where_parts: list[str] = []
+        norm_labels: list[str] = []
+        if labels:
+            norm_labels = [self.registry.resolve_label(lbl) for lbl in labels]
+            label_checks = " OR ".join(f"n:{escape_cypher_identifier(lbl)}" for lbl in norm_labels)
+            where_parts.append(f"({label_checks})")
+
+        single_lbl = norm_labels[0] if len(norm_labels) == 1 else None
+        for flt in prop_filters:
+            where_parts.append(self._compile_filter("n", flt, pb, label=single_lbl))
+
+        where_clause = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+
+        if self.fulltext_syntax == "cypher25_search":
+            # Cypher 25 native SEARCH syntax (opt-in when verified on 2026.10.2).
+            cypher = (
+                f"MATCH (n) SEARCH n IN FULLTEXT INDEX {index_name} FOR {p_query} SCORE AS score"
+                f"{where_clause} "
+                f"RETURN elementId(n) AS element_id, n.{did_col} AS domain_id, "
+                f"labels(n) AS labels, score ORDER BY score DESC LIMIT {p_limit}"
+            )
+        else:
+            cypher = (
+                f"CALL db.index.fulltext.queryNodes('{index_name}', {p_query}) "
+                f"YIELD node AS n, score{where_clause} "
+                f"RETURN elementId(n) AS element_id, n.{did_col} AS domain_id, "
+                f"labels(n) AS labels, score ORDER BY score DESC LIMIT {p_limit}"
+            )
+        return CompiledQuery(
+            cypher=cypher,
+            params=pb.params,
+            compilation_mode="ONLINE",
+            has_attribute_filter=bool(prop_filters),
+        )
+
+    def compile_exact_prop_search(
+        self,
+        label: str,
+        prop_filters: Sequence[PropertyFilter],
+        *,
+        limit: int = 25,
+    ) -> CompiledQuery:
+        """Compile label-scoped exact property lookup (never AllNodesScan)."""
+        norm_label = self.registry.resolve_label(label)
+        pb = _ParamBuilder()
+        did_col = escape_cypher_identifier(self.domain_id_prop)
+        where_parts = [self._compile_filter("n", flt, pb, label=norm_label) for flt in prop_filters]
+        p_limit = pb.add(max(1, int(limit)))
+        where_clause = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        cypher = (
+            f"MATCH (n:{escape_cypher_identifier(norm_label)}){where_clause} "
+            f"RETURN elementId(n) AS element_id, n.{did_col} AS domain_id, "
+            f"labels(n) AS labels, 1.0 AS score LIMIT {p_limit}"
+        )
+        return CompiledQuery(
+            cypher=cypher,
+            params=pb.params,
+            compilation_mode="ONLINE",
+            has_attribute_filter=bool(prop_filters),
+        )
+
+    def compile_sample_values(
+        self,
+        label: str,
+        prop: str,
+        *,
+        prefix: str | None = None,
+        limit: int = 20,
+    ) -> CompiledQuery:
+        """Compile SAMPLE_VALUES operator."""
+        norm_label = self.registry.resolve_label(label)
+        norm_prop = self.registry.resolve_property(prop, label=norm_label)
+        pb = _ParamBuilder()
+        esc_lbl = escape_cypher_identifier(norm_label)
+        esc_prop = escape_cypher_identifier(norm_prop)
+        where_parts = [f"n.{esc_prop} IS NOT NULL"]
+        if prefix:
+            p_pre = pb.add(prefix)
+            where_parts.append(f"toLower(toString(n.{esc_prop})) STARTS WITH toLower({p_pre})")
+        p_limit = pb.add(max(1, int(limit)))
+        cypher = (
+            f"MATCH (n:{esc_lbl}) WHERE {' AND '.join(where_parts)} "
+            f"RETURN n.{esc_prop} AS value, count(*) AS freq "
+            f"ORDER BY freq DESC, value ASC LIMIT {p_limit}"
+        )
+        return CompiledQuery(cypher=cypher, params=pb.params, compilation_mode="ONLINE")
+
+    def compile_typed_expand(
+        self,
+        *,
+        rel_type: str,
+        source_entity_ref: EntityRef | None = None,
+        source_element_ids: Sequence[str] = (),
+        source_label: str | None = None,
+        target_label: str | None = None,
+        direction: DirectionArg = "AUTO",
+        max_hops: int = 1,
+        edge_filters: Sequence[PropertyFilter] = (),
+        target_filters: Sequence[PropertyFilter] = (),
+        limit: int = 25,
+    ) -> CompiledQuery:
+        """Compile TYPED_EXPAND with reciprocity protection and server-side reverse probe (KTD4)."""
+        if max_hops < 1 or max_hops > 3:
+            raise ValueError(f"max_hops must be in 1..3, got {max_hops}")
+        norm_rel = self.registry.resolve_rel(rel_type)
+        eff_src_label = (
+            self.registry.resolve_label(source_entity_ref.label)
+            if source_entity_ref is not None
+            else (self.registry.resolve_label(source_label) if source_label else None)
+        )
+        norm_tgt_label = self.registry.resolve_label(target_label) if target_label else None
+
+        decision: DirectionDecision = self.registry.infer_direction(
+            norm_rel,
+            src_label=eff_src_label,
+            dst_label=norm_tgt_label,
+            requested=direction,
+        )
+
+        def _emit_for_dir(resolved_dir: Literal["OUT", "IN", "BOTH"], pb: _ParamBuilder) -> str:
+            did_col = escape_cypher_identifier(self.domain_id_prop)
+            src_lbl_part = f":{escape_cypher_identifier(eff_src_label)}" if eff_src_label else ""
+            tgt_lbl_part = f":{escape_cypher_identifier(norm_tgt_label)}" if norm_tgt_label else ""
+            rel_pat = _format_rel_pattern("r", norm_rel, resolved_dir, max_hops=max_hops)
+
+            where_parts: list[str] = []
+            seed_prefix = ""
+            if source_entity_ref is not None:
+                p_did = pb.add(source_entity_ref.domain_id)
+                where_parts.append(f"src.{did_col} = {p_did}")
+            elif source_element_ids:
+                p_eids = pb.add(unique_ids(source_element_ids))
+                seed_prefix = element_id_seed("src", src_lbl_part, p_eids) + " "
+            else:
+                raise ValueError(
+                    "compile_typed_expand requires source_entity_ref or source_element_ids"
+                )
+
+            if max_hops == 1:
+                for ef in edge_filters:
+                    where_parts.append(self._compile_filter("r", ef, pb, rel_type=norm_rel))
+            for tf in target_filters:
+                where_parts.append(self._compile_filter("tgt", tf, pb, label=norm_tgt_label))
+
+            p_limit = pb.add(max(1, int(limit)))
+            distinct_kw = (
+                "DISTINCT "
+                if decision.reciprocity_mode == "UNDIRECTED_DISTINCT" or max_hops > 1
+                else ""
+            )
+            edge_id_expr = "elementId(r)" if max_hops == 1 else "null"
+            src_pat = "(src)" if seed_prefix else f"(src{src_lbl_part})"
+            where_str = f"WHERE {' AND '.join(where_parts)} " if where_parts else ""
+            return (
+                f"{seed_prefix}MATCH {src_pat}{rel_pat}(tgt{tgt_lbl_part}) "
+                f"{where_str}"
+                f"RETURN {distinct_kw}elementId(tgt) AS element_id, tgt.{did_col} AS domain_id, "
+                f"labels(tgt) AS labels, elementId(src) AS src_element_id, "
+                f"src.{did_col} AS src_domain_id, {edge_id_expr} AS edge_id "
+                f"LIMIT {p_limit}"
+            )
+
+        pb_main = _ParamBuilder()
+        cypher_main = _emit_for_dir(decision.direction, pb_main)
+
+        reverse_cypher: str | None = None
+        if decision.needs_reverse_probe:
+            pb_rev = _ParamBuilder()
+            rev_dir: Literal["OUT", "IN"] = "IN" if decision.direction == "OUT" else "OUT"
+            reverse_cypher = _emit_for_dir(rev_dir, pb_rev)
+
+        warnings = (decision.note,) if decision.note else ()
+        label_pairs = ((eff_src_label, norm_tgt_label),) if eff_src_label and norm_tgt_label else ()
+        return CompiledQuery(
+            cypher=cypher_main,
+            params=pb_main.params,
+            compilation_mode="ONLINE",
+            reciprocity_applied=decision.reciprocity_mode in ("FORCE_OUT", "UNDIRECTED_DISTINCT"),
+            needs_reverse_probe=decision.needs_reverse_probe,
+            reverse_cypher=reverse_cypher,
+            uses_distinct=(decision.reciprocity_mode == "UNDIRECTED_DISTINCT" or max_hops > 1),
+            warnings=warnings,
+            active_entity_refs=(source_entity_ref,) if source_entity_ref else (),
+            active_rel_types=(norm_rel,),
+            active_label_pairs=label_pairs,
+            has_attribute_filter=bool(edge_filters or target_filters),
+        )
+
+    def _anchor_seed_clause(
+        self,
+        var: str,
+        constraint: IntersectionConstraint,
+        pb: _ParamBuilder,
+    ) -> tuple[str, str, list[str], str | None]:
+        """Like `_anchor_match_clause` but for the *driving* anchor of a query.
+
+        Returns `(seed_prefix, pattern, conds, label)`; element-id anchors become an
+        UNWIND equality seed (see `element_id_seed`) instead of an `IN` filter.
+        """
+        if constraint.anchor_entity_ref is None and constraint.anchor_element_ids:
+            eff_label = (
+                self.registry.resolve_label(constraint.anchor_label)
+                if constraint.anchor_label is not None
+                else None
+            )
+            lbl_part = f":{escape_cypher_identifier(eff_label)}" if eff_label else ""
+            p_eids = pb.add(unique_ids(constraint.anchor_element_ids))
+            return element_id_seed(var, lbl_part, p_eids) + " ", f"({var})", [], eff_label
+        pat, conds, lbl = self._anchor_match_clause(var, constraint, pb)
+        return "", pat, conds, lbl
+
+    def _anchor_match_clause(
+        self,
+        var: str,
+        constraint: IntersectionConstraint,
+        pb: _ParamBuilder,
+    ) -> tuple[str, list[str], str | None]:
+        did_col = escape_cypher_identifier(self.domain_id_prop)
+        eff_label: str | None = None
+        if constraint.anchor_entity_ref is not None:
+            eff_label = self.registry.resolve_label(constraint.anchor_entity_ref.label)
+        elif constraint.anchor_label is not None:
+            eff_label = self.registry.resolve_label(constraint.anchor_label)
+
+        lbl_part = f":{escape_cypher_identifier(eff_label)}" if eff_label else ""
+        conds: list[str] = []
+        if constraint.anchor_entity_ref is not None:
+            p_did = pb.add(constraint.anchor_entity_ref.domain_id)
+            conds.append(f"{var}.{did_col} = {p_did}")
+        elif constraint.anchor_element_ids:
+            p_eids = pb.add(list(constraint.anchor_element_ids))
+            conds.append(f"elementId({var}) IN {p_eids}")
+        elif constraint.anchor_domain_ids:
+            p_dids = pb.add(list(constraint.anchor_domain_ids))
+            conds.append(f"{var}.{did_col} IN {p_dids}")
+        else:
+            raise ValueError(
+                "IntersectionConstraint requires anchor_entity_ref, "
+                "anchor_element_ids, or anchor_domain_ids"
+            )
+        return f"({var}{lbl_part})", conds, eff_label
+
+    def compile_pattern_intersect(
+        self,
+        constraints: Sequence[IntersectionConstraint],
+        *,
+        target_label: str,
+        prop_filters: Sequence[PropertyFilter] = (),
+        allow_soft_relaxation: bool = False,
+        k: int = 25,
+        max_branch_expand: int = 500,
+    ) -> CompiledQuery:
+        """Compile server-side multi-anchor PATTERN_INTERSECT (Theorem 1, AE1, Upgrade 2).
+
+        - Orders constraints by ascending degree/fanout so the lowest-degree anchor always seeds.
+        - Hard mode: semi-join `EXISTS { MATCH ... }` avoids CartesianProduct (O(min deg * k)).
+        - Soft-Hard Pigeonhole mode: seeds ONLY from the 2 lowest-degree anchors with hard
+          `max_branch_expand` cap (skipping hub branch when m=2), scoring exact m/m and (m-1)/m
+          with a per-constraint coverage mask.
+        """
+        if not (2 <= len(constraints) <= 4):
+            raise ValueError(f"PATTERN_INTERSECT requires 2..4 constraints, got {len(constraints)}")
+
+        norm_target = self.registry.resolve_label(target_label)
+        esc_target = escape_cypher_identifier(norm_target)
+        did_col = escape_cypher_identifier(self.domain_id_prop)
+
+        # Rank constraints by ascending expected fanout (Theorem 1 hub protection).
+        indexed: list[tuple[float, int, IntersectionConstraint]] = []
+        for orig_idx, c in enumerate(constraints):
+            norm_rel = self.registry.resolve_rel(c.rel_type)
+            src_lbl = (
+                c.anchor_entity_ref.label if c.anchor_entity_ref is not None else c.anchor_label
+            )
+            est_deg = (
+                float(c.anchor_degree)
+                if c.anchor_degree is not None
+                else self.registry.estimate_fanout(
+                    norm_rel, src_label=src_lbl, dst_label=norm_target
+                )
+            )
+            indexed.append((est_deg, orig_idx, c))
+        indexed.sort(key=lambda tup: (tup[0], tup[1]))
+
+        pb = _ParamBuilder()
+        reciprocity_applied = False
+        active_refs: list[EntityRef] = []
+        active_rels: list[str] = []
+        bound_clauses: list[str] = []
+        label_pairs: list[tuple[str, str]] = []
+
+        for _, _, c in indexed:
+            if c.anchor_entity_ref is not None:
+                active_refs.append(c.anchor_entity_ref)
+            nr = self.registry.resolve_rel(c.rel_type)
+            active_rels.append(nr)
+            if c.clause_id:
+                bound_clauses.append(c.clause_id)
+            al = c.anchor_entity_ref.label if c.anchor_entity_ref else c.anchor_label
+            if al:
+                label_pairs.append((self.registry.resolve_label(al), norm_target))
+
+        def _constraint_exists_expr(orig_idx: int, c: IntersectionConstraint) -> str:
+            nonlocal reciprocity_applied
+            nr = self.registry.resolve_rel(c.rel_type)
+            avar = f"a_{orig_idx}"
+            rvar = f"r_{orig_idx}"
+            a_pat, a_conds, a_lbl = self._anchor_match_clause(avar, c, pb)
+            dec = self.registry.infer_direction(
+                nr, src_label=a_lbl, dst_label=norm_target, requested=c.direction
+            )
+            if dec.reciprocity_mode in ("FORCE_OUT", "UNDIRECTED_DISTINCT"):
+                reciprocity_applied = True
+            r_pat = _format_rel_pattern(rvar, nr, dec.direction)
+            for ef in c.edge_filters:
+                a_conds.append(self._compile_filter(rvar, ef, pb, rel_type=nr))
+            return f"EXISTS {{ MATCH {a_pat}{r_pat}(t) WHERE {' AND '.join(a_conds)} }}"
+
+        if not allow_soft_relaxation:
+            # Hard m/m semi-join seeded strictly from lowest-degree anchor `indexed[0]`.
+            _, idx0, c0 = indexed[0]
+            nr0 = self.registry.resolve_rel(c0.rel_type)
+            a0_seed, a0_pat, where_parts, a0_lbl = self._anchor_seed_clause("a0", c0, pb)
+            dec0 = self.registry.infer_direction(
+                nr0, src_label=a0_lbl, dst_label=norm_target, requested=c0.direction
+            )
+            if dec0.reciprocity_mode in ("FORCE_OUT", "UNDIRECTED_DISTINCT"):
+                reciprocity_applied = True
+            r0_pat = _format_rel_pattern("r0", nr0, dec0.direction)
+            for ef in c0.edge_filters:
+                where_parts.append(self._compile_filter("r0", ef, pb, rel_type=nr0))
+            for tf in prop_filters:
+                where_parts.append(self._compile_filter("t", tf, pb, label=norm_target))
+
+            for _, orig_i, ci in indexed[1:]:
+                where_parts.append(_constraint_exists_expr(orig_i, ci))
+
+            m = len(constraints)
+            p_k = pb.add(max(1, int(k)))
+            full_mask = "[" + ", ".join("1" for _ in range(m)) + "]"
+            where_str = f"WHERE {' AND '.join(where_parts)} " if where_parts else ""
+            cypher = (
+                f"{a0_seed}MATCH {a0_pat}{r0_pat}(t:{esc_target}) "
+                f"{where_str}"
+                f"RETURN DISTINCT elementId(t) AS element_id, t.{did_col} AS domain_id, "
+                f"labels(t) AS labels, {m} AS matched_count, {full_mask} AS clause_mask "
+                f"LIMIT {p_k}"
+            )
+            return CompiledQuery(
+                cypher=cypher,
+                params=pb.params,
+                compilation_mode="ONLINE",
+                reciprocity_applied=reciprocity_applied,
+                soft_relaxation_used=False,
+                uses_distinct=True,
+                active_entity_refs=tuple(active_refs),
+                active_rel_types=tuple(dict.fromkeys(active_rels)),
+                bound_clause_ids=tuple(bound_clauses),
+                active_label_pairs=tuple(dict.fromkeys(label_pairs)),
+                has_attribute_filter=bool(prop_filters or any(c.edge_filters for c in constraints)),
+            )
+
+        # Soft-Hard Pigeonhole (m-1)/m relaxation seeded from at most the 2 lowest-degree anchors.
+        m = len(constraints)
+        seed_branches: list[tuple[float, int, IntersectionConstraint]] = [indexed[0]]
+        if len(indexed) >= 2:
+            deg1, idx1, c1 = indexed[1]
+            # For m=2, never expand a massive hub second branch beyond max_branch_expand!
+            if not (m == 2 and deg1 > float(max_branch_expand)):
+                seed_branches.append((deg1, idx1, c1))
+
+        p_branch_cap = pb.add(max(10, int(max_branch_expand)))
+        union_parts: list[str] = []
+        for b_num, (_, _, bc) in enumerate(seed_branches):
+            bnr = self.registry.resolve_rel(bc.rel_type)
+            b_seed, ba_pat, b_conds, ba_lbl = self._anchor_seed_clause(f"sa_{b_num}", bc, pb)
+            bdec = self.registry.infer_direction(
+                bnr, src_label=ba_lbl, dst_label=norm_target, requested=bc.direction
+            )
+            if bdec.reciprocity_mode in ("FORCE_OUT", "UNDIRECTED_DISTINCT"):
+                reciprocity_applied = True
+            br_pat = _format_rel_pattern(f"sr_{b_num}", bnr, bdec.direction)
+            for ef in bc.edge_filters:
+                b_conds.append(self._compile_filter(f"sr_{b_num}", ef, pb, rel_type=bnr))
+            for tf in prop_filters:
+                b_conds.append(self._compile_filter("t", tf, pb, label=norm_target))
+            b_where = f"WHERE {' AND '.join(b_conds)} " if b_conds else ""
+            union_parts.append(
+                f"{b_seed}MATCH {ba_pat}{br_pat}(t:{esc_target}) "
+                f"{b_where}"
+                f"RETURN DISTINCT t LIMIT {p_branch_cap}"
+            )
+
+        seed_subquery = (
+            f"CALL {{ {' UNION '.join(union_parts)} }}"
+            if len(union_parts) > 1
+            else f"CALL {{ {union_parts[0]} }}"
+        )
+
+        # Score exact coverage mask in original constraint order.
+        mask_exprs = [
+            f"CASE WHEN {_constraint_exists_expr(orig_i, c)} THEN 1 ELSE 0 END"
+            for orig_i, c in enumerate(constraints)
+        ]
+        mask_list_expr = "[" + ", ".join(mask_exprs) + "]"
+        sum_expr = " + ".join(mask_exprs)
+        p_min_match = pb.add(max(1, m - 1))
+        p_k = pb.add(max(1, int(k)))
+
+        cypher = (
+            f"{seed_subquery} "
+            f"WITH DISTINCT t, {mask_list_expr} AS clause_mask, ({sum_expr}) AS matched_count "
+            f"WHERE matched_count >= {p_min_match} "
+            f"RETURN elementId(t) AS element_id, t.{did_col} AS domain_id, "
+            f"labels(t) AS labels, matched_count, clause_mask "
+            f"ORDER BY matched_count DESC, domain_id ASC LIMIT {p_k}"
+        )
+        return CompiledQuery(
+            cypher=cypher,
+            params=pb.params,
+            compilation_mode="ONLINE",
+            reciprocity_applied=reciprocity_applied,
+            soft_relaxation_used=True,
+            uses_distinct=True,
+            active_entity_refs=tuple(active_refs),
+            active_rel_types=tuple(dict.fromkeys(active_rels)),
+            bound_clause_ids=tuple(bound_clauses),
+            active_label_pairs=tuple(dict.fromkeys(label_pairs)),
+            has_attribute_filter=bool(prop_filters or any(c.edge_filters for c in constraints)),
+        )
+
+    def compile_check_absence(
+        self,
+        *,
+        source_entity_ref: EntityRef | None = None,
+        source_element_ids: Sequence[str] = (),
+        source_label: str | None = None,
+        forbidden_rel: str,
+        direction: DirectionArg = "AUTO",
+        forbidden_target_label: str | None = None,
+        forbidden_target_entity_ref: EntityRef | None = None,
+        forbidden_target_element_ids: Sequence[str] = (),
+        edge_filters: Sequence[PropertyFilter] = (),
+        limit: int = 200,
+    ) -> CompiledQuery:
+        """Compile CHECK_ABSENCE using `NOT EXISTS { MATCH ... }` (AE3)."""
+        norm_rel = self.registry.resolve_rel(forbidden_rel)
+        eff_src_lbl = (
+            self.registry.resolve_label(source_entity_ref.label)
+            if source_entity_ref is not None
+            else (self.registry.resolve_label(source_label) if source_label else None)
+        )
+        eff_tgt_lbl = (
+            self.registry.resolve_label(forbidden_target_entity_ref.label)
+            if forbidden_target_entity_ref is not None
+            else (
+                self.registry.resolve_label(forbidden_target_label)
+                if forbidden_target_label
+                else None
+            )
+        )
+        dec = self.registry.infer_direction(
+            norm_rel, src_label=eff_src_lbl, dst_label=eff_tgt_lbl, requested=direction
+        )
+
+        pb = _ParamBuilder()
+        did_col = escape_cypher_identifier(self.domain_id_prop)
+        src_lbl_part = f":{escape_cypher_identifier(eff_src_lbl)}" if eff_src_lbl else ""
+        tgt_lbl_part = f":{escape_cypher_identifier(eff_tgt_lbl)}" if eff_tgt_lbl else ""
+
+        outer_where: list[str] = []
+        match_head = f"MATCH (n{src_lbl_part}) WHERE "
+        if source_entity_ref is not None:
+            outer_where.append(f"n.{did_col} = {pb.add(source_entity_ref.domain_id)}")
+        elif source_element_ids:
+            seed = element_id_seed("n", src_lbl_part, pb.add(unique_ids(source_element_ids)))
+            match_head = f"{seed} AND "
+        else:
+            raise ValueError(
+                "compile_check_absence requires source_entity_ref or source_element_ids"
+            )
+
+        inner_where: list[str] = []
+        if forbidden_target_entity_ref is not None:
+            inner_where.append(f"f.{did_col} = {pb.add(forbidden_target_entity_ref.domain_id)}")
+        elif forbidden_target_element_ids:
+            inner_where.append(f"elementId(f) IN {pb.add(list(forbidden_target_element_ids))}")
+        for ef in edge_filters:
+            inner_where.append(self._compile_filter("rf", ef, pb, rel_type=norm_rel))
+
+        r_pat = _format_rel_pattern("rf", norm_rel, dec.direction)
+        inner_where_str = f" WHERE {' AND '.join(inner_where)}" if inner_where else ""
+        outer_where.append(f"NOT EXISTS {{ MATCH (n){r_pat}(f{tgt_lbl_part}){inner_where_str} }}")
+        p_limit = pb.add(max(1, int(limit)))
+
+        cypher = (
+            f"{match_head}{' AND '.join(outer_where)} "
+            f"RETURN elementId(n) AS element_id, n.{did_col} AS domain_id, labels(n) AS labels "
+            f"LIMIT {p_limit}"
+        )
+        refs = tuple(r for r in (source_entity_ref, forbidden_target_entity_ref) if r is not None)
+        return CompiledQuery(
+            cypher=cypher,
+            params=pb.params,
+            compilation_mode="ONLINE",
+            reciprocity_applied=dec.reciprocity_mode in ("FORCE_OUT", "UNDIRECTED_DISTINCT"),
+            active_entity_refs=refs,
+            active_rel_types=(norm_rel,),
+            has_negation=True,
+            has_attribute_filter=bool(edge_filters),
+        )
+
+    def compile_aggregate_project(self, spec: AggregatePlanSpec) -> CompiledQuery:
+        """Compile Regime A PSJS-compatible single-query Cypher (with fallback detection) (KTD4).
+
+        Guarantees:
+        - All MATCH / OPTIONAL MATCH / WHERE clauses with explicit node/edge variables appear
+          strictly BEFORE any `WITH ... AS ...` or `RETURN` so official `get_ps_cypher()` captures
+          the complete provenance subgraph.
+        - Symmetry-breaking `elementId(src) < elementId(dst)` inserted for unanchored symmetric
+          pair counting (`rho >= 0.999` and neither endpoint anchored).
+        - Multi-stage plans (`UNION`, `HAVING`, `chained_aggregations`) explicitly set
+          `psjs_fallback_mode=True` while preserving exact `EX`.
+        """
+        pb = _ParamBuilder()
+        did_col = escape_cypher_identifier(self.domain_id_prop)
+        norm_root_lbl = self.registry.resolve_label(spec.root_label)
+        esc_root_lbl = escape_cypher_identifier(norm_root_lbl)
+
+        psjs_fallback = bool(
+            spec.is_union_plan
+            or spec.having_filters
+            or spec.chained_aggregations
+            or (spec.root_element_ids and spec.root_entity_ref is None)
+        )
+
+        reciprocity_applied = False
+        symmetry_breaking = False
+        active_refs: list[EntityRef] = []
+        active_rels: list[str] = []
+        label_pairs: list[tuple[str, str]] = []
+        warnings: list[str] = []
+
+        # Track anchored variables to detect unanchored symmetric pair counting.
+        anchored_vars: set[str] = set()
+        var_labels: dict[str, str] = {spec.root_var: norm_root_lbl}
+
+        match_clauses: list[str] = [f"MATCH ({spec.root_var}:{esc_root_lbl})"]
+        # One predicate list per MATCH clause: Cypher binds a WHERE to the immediately
+        # preceding (OPTIONAL) MATCH, so a mandatory predicate trailing an OPTIONAL MATCH
+        # would only null out the optional part instead of filtering rows.
+        clause_wheres: list[list[str]] = [[]]
+        clause_optional: list[bool] = [False]
+        binding_clause: dict[str, int] = {spec.root_var: 0}
+        where_clauses = clause_wheres[0]
+
+        if spec.root_entity_ref is not None:
+            active_refs.append(spec.root_entity_ref)
+            anchored_vars.add(spec.root_var)
+            where_clauses.append(
+                f"{spec.root_var}.{did_col} = {pb.add(spec.root_entity_ref.domain_id)}"
+            )
+        elif spec.root_element_ids:
+            anchored_vars.add(spec.root_var)
+            seed_var = f"{spec.root_var}_seed_eid"
+            match_clauses[0] = (
+                f"UNWIND {pb.add(unique_ids(spec.root_element_ids))} AS {seed_var} "
+                + match_clauses[0]
+            )
+            where_clauses.append(f"elementId({spec.root_var}) = {seed_var}")
+
+        for flt in spec.root_filters:
+            where_clauses.append(self._compile_filter(spec.root_var, flt, pb, label=norm_root_lbl))
+
+        for hop in spec.hops:
+            nr = self.registry.resolve_rel(hop.rel_type)
+            active_rels.append(nr)
+            src_lbl = (
+                self.registry.resolve_label(hop.src_label)
+                if hop.src_label
+                else var_labels.get(hop.src_var)
+            )
+            dst_lbl = (
+                self.registry.resolve_label(hop.dst_entity_ref.label)
+                if hop.dst_entity_ref is not None
+                else (self.registry.resolve_label(hop.dst_label) if hop.dst_label else None)
+            )
+            if dst_lbl:
+                var_labels[hop.dst_var] = dst_lbl
+            if src_lbl and dst_lbl:
+                label_pairs.append((src_lbl, dst_lbl))
+
+            dec = self.registry.infer_direction(
+                nr, src_label=src_lbl, dst_label=dst_lbl, requested=hop.direction
+            )
+            if dec.reciprocity_mode in ("FORCE_OUT", "UNDIRECTED_DISTINCT"):
+                reciprocity_applied = True
+                if dec.note:
+                    warnings.append(dec.note)
+
+            r_pat = _format_rel_pattern(hop.rel_var, nr, dec.direction)
+            dst_lbl_part = f":{escape_cypher_identifier(dst_lbl)}" if dst_lbl else ""
+            kw = "OPTIONAL MATCH" if hop.optional else "MATCH"
+            match_clauses.append(f"{kw} ({hop.src_var}){r_pat}({hop.dst_var}{dst_lbl_part})")
+            hop_idx = len(match_clauses) - 1
+            clause_wheres.append([])
+            clause_optional.append(hop.optional)
+            binding_clause.setdefault(hop.dst_var, hop_idx)
+            binding_clause.setdefault(hop.rel_var, hop_idx)
+            where_clauses = clause_wheres[hop_idx]
+
+            if hop.dst_entity_ref is not None:
+                active_refs.append(hop.dst_entity_ref)
+                anchored_vars.add(hop.dst_var)
+                where_clauses.append(
+                    f"{hop.dst_var}.{did_col} = {pb.add(hop.dst_entity_ref.domain_id)}"
+                )
+            for ef in hop.edge_filters:
+                where_clauses.append(self._compile_filter(hop.rel_var, ef, pb, rel_type=nr))
+            for df in hop.dst_filters:
+                where_clauses.append(self._compile_filter(hop.dst_var, df, pb, label=dst_lbl))
+
+            # Unanchored symmetric pair counting -> insert symmetry-breaking elementId(a) < b.
+            if (
+                dec.is_same_label_symmetric
+                and dec.reciprocity_mode == "FORCE_OUT"
+                and hop.src_var not in anchored_vars
+                and hop.dst_var not in anchored_vars
+                and spec.agg_fn in ("COUNT", "COUNT_DISTINCT")
+            ):
+                where_clauses.append(f"elementId({hop.src_var}) < elementId({hop.dst_var})")
+                symmetry_breaking = True
+
+        # Negation (`NOT EXISTS`) placed in outer WHERE BEFORE any WITH/RETURN!
+        for abs_c in spec.absence_constraints:
+            nr = self.registry.resolve_rel(abs_c.forbidden_rel)
+            active_rels.append(nr)
+            src_lbl = (
+                self.registry.resolve_label(abs_c.src_label)
+                if abs_c.src_label
+                else var_labels.get(abs_c.src_var)
+            )
+            tgt_lbl = (
+                self.registry.resolve_label(abs_c.forbidden_target_entity_ref.label)
+                if abs_c.forbidden_target_entity_ref is not None
+                else (
+                    self.registry.resolve_label(abs_c.forbidden_target_label)
+                    if abs_c.forbidden_target_label
+                    else None
+                )
+            )
+            dec = self.registry.infer_direction(
+                nr, src_label=src_lbl, dst_label=tgt_lbl, requested=abs_c.direction
+            )
+            r_pat = _format_rel_pattern("rf", nr, dec.direction)
+            tgt_lbl_part = f":{escape_cypher_identifier(tgt_lbl)}" if tgt_lbl else ""
+            inner_conds: list[str] = []
+            if abs_c.forbidden_target_entity_ref is not None:
+                active_refs.append(abs_c.forbidden_target_entity_ref)
+                inner_conds.append(
+                    f"f.{did_col} = {pb.add(abs_c.forbidden_target_entity_ref.domain_id)}"
+                )
+            elif abs_c.forbidden_target_element_ids:
+                inner_conds.append(
+                    f"elementId(f) IN {pb.add(list(abs_c.forbidden_target_element_ids))}"
+                )
+            for ef in abs_c.edge_filters:
+                inner_conds.append(self._compile_filter("rf", ef, pb, rel_type=nr))
+            inner_where = f" WHERE {' AND '.join(inner_conds)}" if inner_conds else ""
+            # Negation filters rows at the clause that binds its source variable.
+            clause_wheres[binding_clause.get(abs_c.src_var, 0)].append(
+                f"NOT EXISTS {{ MATCH ({abs_c.src_var}){r_pat}(f{tgt_lbl_part}){inner_where} }}"
+            )
+
+        # Assemble prefix (ALL MATCH/OPTIONAL MATCH/WHERE strictly before WITH / UNWIND / RETURN).
+        parts: list[str] = []
+        if any(clause_optional):
+            for clause, preds in zip(match_clauses, clause_wheres, strict=True):
+                parts.append(clause)
+                if preds:
+                    parts.append("WHERE " + " AND ".join(preds))
+        else:
+            # All-mandatory plans: a single trailing WHERE is equivalent and keeps PSJS output
+            # identical to the gold-style `MATCH ... MATCH ... WHERE ...` layout.
+            parts.extend(match_clauses)
+            all_preds = [p for preds in clause_wheres for p in preds]
+            if all_preds:
+                parts.append("WHERE " + " AND ".join(all_preds))
+
+        # Variables bound by the MATCH prefix; any other bare name a model writes in a
+        # projection is a property of the target variable (never an undefined variable).
+        bound_vars = {spec.root_var, *var_labels}
+        for hop in spec.hops:
+            bound_vars.update((hop.src_var, hop.rel_var, hop.dst_var))
+        target_var = spec.target_var
+        if target_var not in bound_vars:
+            # The default `n0` is unbound whenever the model renames root_var; the last
+            # traversed node is the entity the projection is about.
+            target_var = spec.hops[-1].dst_var if spec.hops else spec.root_var
+            warnings.append(
+                f"target_var {spec.target_var!r} is not a bound variable; using {target_var!r}"
+            )
+
+        if spec.unwind_prop:
+            uprop = self.registry.resolve_property(
+                spec.unwind_prop, label=var_labels.get(target_var)
+            )
+            parts.append(
+                f"UNWIND {target_var}.{escape_cypher_identifier(uprop)} AS unwind_item"
+            )
+
+        uses_distinct = False
+        if spec.distinct_entity and not spec.group_by and spec.agg_fn is None:
+            uses_distinct = True
+
+        if spec.unwind_prop:
+            bound_vars.add("unwind_item")
+
+        def projection_item(name: str) -> str:
+            if "." in name:
+                vname, pname = name.split(".", 1)
+                vprop = self.registry.resolve_property(pname, label=var_labels.get(vname))
+                return f"{vname}.{escape_cypher_identifier(vprop)} AS {vname}_{vprop}"
+            if name in bound_vars:
+                return name
+            tprop = self.registry.resolve_property(name, label=var_labels.get(target_var))
+            return (
+                f"{target_var}.{escape_cypher_identifier(tprop)} "
+                f"AS {escape_cypher_identifier(tprop)}"
+            )
+
+        # Build projection / aggregation items.
+        ret_items: list[str] = [projection_item(gb) for gb in spec.group_by]
+
+        if spec.agg_fn is not None:
+            agg_target = spec.agg_var or target_var
+            if agg_target not in bound_vars:
+                # Models often put the output alias here; aggregate over the target instead.
+                warnings.append(
+                    f"agg_var {agg_target!r} is not a bound variable; using {target_var!r}"
+                )
+                agg_target = target_var
+            if spec.agg_prop:
+                aprop = self.registry.resolve_property(
+                    spec.agg_prop, label=var_labels.get(agg_target)
+                )
+                agg_expr_inner = f"{agg_target}.{escape_cypher_identifier(aprop)}"
+            else:
+                agg_expr_inner = agg_target
+
+            if spec.agg_fn == "COUNT_DISTINCT":
+                agg_call = f"count(DISTINCT {agg_expr_inner})"
+                uses_distinct = True
+            elif spec.agg_fn == "COUNT":
+                agg_call = (
+                    f"count(DISTINCT {agg_expr_inner})"
+                    if spec.distinct_entity
+                    else f"count({agg_expr_inner})"
+                )
+                uses_distinct = uses_distinct or spec.distinct_entity
+            else:
+                agg_call = f"{spec.agg_fn.lower()}({agg_expr_inner})"
+            ret_items.append(f"{agg_call} AS {escape_cypher_identifier(spec.agg_alias)}")
+        elif spec.return_fields:
+            ret_items.extend(projection_item(rf) for rf in spec.return_fields)
+        else:
+            ret_items.append(f"{target_var}.{did_col} AS domain_id")
+
+        if spec.having_filters:
+            # HAVING requires WITH after aggregation -> explicit psjs_fallback_mode=True.
+            parts.append("WITH " + ", ".join(ret_items))
+            having_conds: list[str] = []
+            for hf in spec.having_filters:
+                # Filter directly against alias produced in WITH.
+                alias = escape_cypher_identifier(hf.prop)
+                pval = pb.add(hf.value)
+                having_conds.append(f"{alias} {_CYPHER_COMPARISON.get(hf.op, hf.op)} {pval}")
+            parts.append("WHERE " + " AND ".join(having_conds))
+            alias_names = [item.split(" AS ")[-1].strip() for item in ret_items]
+            parts.append("RETURN " + ", ".join(alias_names))
+        else:
+            dist_kw = "DISTINCT " if (uses_distinct and spec.agg_fn is None) else ""
+            parts.append(f"RETURN {dist_kw}" + ", ".join(ret_items))
+
+        if spec.sort_by:
+            output_aliases = {
+                item.rsplit(" AS ", 1)[-1].strip().strip("`") for item in ret_items
+            }
+            if "." not in spec.sort_by:
+                if spec.sort_by in output_aliases or spec.sort_by in bound_vars:
+                    sort_expr = escape_cypher_identifier(spec.sort_by)
+                else:
+                    tprop = self.registry.resolve_property(
+                        spec.sort_by, label=var_labels.get(target_var)
+                    )
+                    sort_expr = f"{target_var}.{escape_cypher_identifier(tprop)}"
+            else:
+                svar, sprop = spec.sort_by.split(".", 1)
+                esc_sprop = escape_cypher_identifier(self.registry.resolve_property(sprop))
+                sort_expr = f"{svar}.{esc_sprop}"
+            parts.append(f"ORDER BY {sort_expr} {spec.sort_dir}")
+        if spec.limit is not None:
+            parts.append(f"LIMIT {pb.add(int(spec.limit))}")
+
+        cypher = " ".join(parts)
+        return CompiledQuery(
+            cypher=cypher,
+            params=pb.params,
+            compilation_mode="REGIME_A_FALLBACK" if psjs_fallback else "REGIME_A_PSJS",
+            reciprocity_applied=reciprocity_applied,
+            symmetry_breaking_applied=symmetry_breaking,
+            psjs_fallback_mode=psjs_fallback,
+            uses_distinct=uses_distinct,
+            warnings=tuple(dict.fromkeys(warnings)),
+            active_entity_refs=tuple(active_refs),
+            active_rel_types=tuple(dict.fromkeys(active_rels)),
+            bound_clause_ids=spec.bound_clause_ids,
+            active_label_pairs=tuple(dict.fromkeys(label_pairs)),
+            has_negation=bool(spec.absence_constraints),
+            has_aggregation=spec.agg_fn is not None,
+            has_attribute_filter=bool(
+                spec.root_filters
+                or any(h.edge_filters or h.dst_filters for h in spec.hops)
+                or spec.having_filters
+            ),
+        )

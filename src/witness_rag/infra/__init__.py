@@ -1,0 +1,43 @@
+"""Neo4j container lifecycle, RAM budget guard, and manifest sealing utilities (U2)."""
+
+from witness_rag.infra.container_manager import (
+    DatasetPinConfig,
+    EmbeddingConfig,
+    HostRamBudget,
+    ManifestVerificationError,
+    Neo4jContainerManager,
+    Neo4jProfile,
+    ProfilesConfig,
+    RamBudgetExceededError,
+    SplitGovernance,
+    TestSplitGuardError,
+    WriteCanaryFailedError,
+    assert_ram_budget,
+    assert_split_allowed,
+    compute_serve_ram_gib,
+    load_manifest,
+    load_profiles_config,
+    parse_neo4j_auth,
+    seal_manifest,
+)
+
+__all__ = [
+    "DatasetPinConfig",
+    "EmbeddingConfig",
+    "HostRamBudget",
+    "ManifestVerificationError",
+    "Neo4jContainerManager",
+    "Neo4jProfile",
+    "ProfilesConfig",
+    "RamBudgetExceededError",
+    "SplitGovernance",
+    "TestSplitGuardError",
+    "WriteCanaryFailedError",
+    "assert_ram_budget",
+    "assert_split_allowed",
+    "compute_serve_ram_gib",
+    "load_manifest",
+    "load_profiles_config",
+    "parse_neo4j_auth",
+    "seal_manifest",
+]

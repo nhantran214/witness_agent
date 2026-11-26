@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "witness-lpg-rag"
+version = "0.1.0"
+description = "Hybrid LPG Retrieval Operator Algebra and Minimal Why-Provenance Witness Agent for Neo4j GraphRAG"
+requires-python = ">=3.13"
+dependencies = [
+    "pydantic>=2.10,<3.0",
+    "neo4j>=6.4.1",
+    "igraph>=0.11.8",
+    "numpy>=2.1",
+    "faiss-cpu>=1.10",
+    "huggingface-hub>=0.28",
+    "torch>=2.6",
+    "sentence-transformers>=3.4",
+    "lark>=1.2",
+    "httpx>=0.28",
+    "tiktoken>=0.9",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.0",
+    "ruff>=0.11",
+    "mypy>=1.15",
+    "types-PyYAML>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "integration: marks tests requiring a live Neo4j or Docker container",
+    "slow: marks slow benchmark or large-graph tests",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+packages = ["witness_rag"]
+mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = [
+    "faiss",
+    "faiss.*",
+    "igraph",
+    "igraph.*",
+    "sentence_transformers",
+    "sentence_transformers.*",
+    "huggingface_hub",
+    "huggingface_hub.*",
+]
+ignore_missing_imports = true

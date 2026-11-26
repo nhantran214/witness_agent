@@ -1,0 +1,120 @@
+# Q1 STaRK Evaluation Configuration (U8, R11-R15)
+# Default split is strictly `val`; running on `test` requires explicit `--allow-test-eval` (KTD7).
+experiment_name: stark_q1_eval
+benchmark: stark
+output_mode: RANKED_ENTITIES
+split: val
+allow_test_eval: false
+
+datasets:
+  - stark_prime
+  - stark_mag
+  - stark_amazon
+
+compute_matched:
+  n_trajectories: [1, 3]
+  max_steps: 10
+  max_verifier_rejections: 2
+  max_plan_revisions: 2
+  max_parse_retries: 2
+  seed: 42
+  cache_mode: read_write
+
+models:
+  local_primary: qwen3_14b_awq
+  local_secondary: gpt_oss_20b_mxfp4
+  api_frontier: gpt-4o
+
+baselines:
+  - hybrid_rag
+  - freeform_cypher
+  - ark_style_agent
+  - official_stark_runner
+
+# Standard embedding reference slice on STaRK-PRIME (R13)
+standard_embedding_reference_slice:
+  dataset: stark_prime
+  split: val
+  embedding_backends:
+    - Qwen/Qwen3-Embedding-0.6B
+    - text-embedding-ada-002
+    - text-embedding-3-large
+
+# Operator ablation presets (R13)
+operator_ablations:
+  full_11: null
+  no_pattern_intersect:
+    - SCHEMA_INSPECT
+    - SAMPLE_VALUES
+    - ANCHOR_SEARCH
+    - TYPED_EXPAND
+    - SET_COMBINE
+    - CHECK_ABSENCE
+    - AGGREGATE_PROJECT
+    - INSPECT_NODES
+    - SCORE_SEMANTIC
+    - SUBMIT_WITNESS
+  no_check_absence:
+    - SCHEMA_INSPECT
+    - SAMPLE_VALUES
+    - ANCHOR_SEARCH
+    - TYPED_EXPAND
+    - PATTERN_INTERSECT
+    - SET_COMBINE
+    - AGGREGATE_PROJECT
+    - INSPECT_NODES
+    - SCORE_SEMANTIC
+    - SUBMIT_WITNESS
+  no_score_semantic:
+    - SCHEMA_INSPECT
+    - SAMPLE_VALUES
+    - ANCHOR_SEARCH
+    - TYPED_EXPAND
+    - PATTERN_INTERSECT
+    - SET_COMBINE
+    - CHECK_ABSENCE
+    - AGGREGATE_PROJECT
+    - INSPECT_NODES
+    - SUBMIT_WITNESS
+  no_inspect_nodes:
+    - SCHEMA_INSPECT
+    - SAMPLE_VALUES
+    - ANCHOR_SEARCH
+    - TYPED_EXPAND
+    - PATTERN_INTERSECT
+    - SET_COMBINE
+    - CHECK_ABSENCE
+    - AGGREGATE_PROJECT
+    - SCORE_SEMANTIC
+    - SUBMIT_WITNESS
+
+# 4-input rerank ablation matrix proving Proposition 3 (R13)
+rerank_ablation_matrix:
+  modes:
+    - no_rerank
+    - node_only
+    - full_trace
+    - minimal_witness
+  top_m: 15
+
+# Cold-latency benchmark slice separated from deterministic cache (R12)
+cold_latency_slice:
+  enabled: true
+  n_queries: 100
+  cache_mode: record_only
+
+# Decoupled frozen downstream reader evaluation slice (R15)
+downstream_r15_slice:
+  enabled: true
+  n_queries: 200
+  variants:
+    - minimal_witness
+    - coarse_witness
+    - pcst
+    - full_trace
+  non_inferiority_margin: 0.02
+
+statistics:
+  randomization_resamples: 10000
+  alpha: 0.05
+  multiple_testing_correction: holm_bonferroni

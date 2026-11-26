@@ -1,0 +1,101 @@
+# Q1 CypherBench Evaluation Configuration (U8, R11-R15)
+# Default split is strictly `dev` (`terrorist_attack`); `test` requires `--allow-test-eval` (KTD7).
+experiment_name: cypherbench_q1_eval
+benchmark: cypherbench
+output_mode: EXACT_TABLE
+split: dev
+allow_test_eval: false
+
+dev_datasets:
+  - terrorist_attack
+
+test_datasets:
+  - company
+  - flight_accident
+  - geography
+  - movie
+  - nba
+  - politics
+  - soccer
+
+gold_references_path: artifacts/gold_references/terrorist_attack_gold_references.jsonl
+
+compute_matched:
+  n_trajectories: [1, 3]
+  max_steps: 10
+  max_verifier_rejections: 2
+  max_plan_revisions: 2
+  max_parse_retries: 2
+  seed: 42
+  cache_mode: read_write
+
+models:
+  local_primary: qwen3_14b_awq
+  local_secondary: gpt_oss_20b_mxfp4
+  api_frontier: gpt-4o
+
+baselines:
+  - hybrid_rag
+  - freeform_cypher
+  - ark_style_agent
+  - official_cypherbench_runner
+
+# Operator ablation presets (R13)
+operator_ablations:
+  full_11: null
+  no_pattern_intersect:
+    - SCHEMA_INSPECT
+    - SAMPLE_VALUES
+    - ANCHOR_SEARCH
+    - TYPED_EXPAND
+    - SET_COMBINE
+    - CHECK_ABSENCE
+    - AGGREGATE_PROJECT
+    - INSPECT_NODES
+    - SCORE_SEMANTIC
+    - SUBMIT_WITNESS
+  no_check_absence:
+    - SCHEMA_INSPECT
+    - SAMPLE_VALUES
+    - ANCHOR_SEARCH
+    - TYPED_EXPAND
+    - PATTERN_INTERSECT
+    - SET_COMBINE
+    - AGGREGATE_PROJECT
+    - INSPECT_NODES
+    - SCORE_SEMANTIC
+    - SUBMIT_WITNESS
+  no_aggregate_project:
+    - SCHEMA_INSPECT
+    - SAMPLE_VALUES
+    - ANCHOR_SEARCH
+    - TYPED_EXPAND
+    - PATTERN_INTERSECT
+    - SET_COMBINE
+    - CHECK_ABSENCE
+    - INSPECT_NODES
+    - SCORE_SEMANTIC
+    - SUBMIT_WITNESS
+
+# Cold-latency benchmark slice separated from deterministic cache (R12)
+cold_latency_slice:
+  enabled: true
+  n_queries: 100
+  cache_mode: record_only
+
+# Decoupled frozen downstream reader evaluation slice (R15)
+downstream_r15_slice:
+  enabled: true
+  n_queries: 200
+  non_aggregation_only: true
+  variants:
+    - minimal_witness
+    - coarse_witness
+    - pcst
+    - full_trace
+  non_inferiority_margin: 0.02
+
+statistics:
+  randomization_resamples: 10000
+  alpha: 0.05
+  multiple_testing_correction: holm_bonferroni

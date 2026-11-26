@@ -1,0 +1,123 @@
+# Host RAM budget and per-graph Neo4j 2026.10.2-community profiles (KTD1, KTD2, KTD7).
+# Hard invariant:
+#   neo4j_heap_gib + neo4j_pagecache_gib + vector_mmap_gib + vllm_host_gib + embedder_ram_gib
+#   <= host_ram_gib * max_budget_fraction (24.0 GiB on 30 GiB workstation).
+
+host_budget:
+  host_ram_gib: 30.0
+  max_budget_fraction: 0.80
+  vllm_host_gib: 3.5
+  embedder_ram_gib: 2.5
+
+embedding:
+  default_model_id: "Qwen/Qwen3-Embedding-0.6B"
+  default_dim: 1024
+  online_device: "cpu"
+  ingest_device: "cuda"
+
+datasets:
+  stark:
+    hf_repo_id: "snap-stanford/stark"
+    # HEAD of the HF dataset repo on 2026-11-26 (not yet validated by the STaRK sanity gate).
+    pinned_commit_sha: "88269e23e90587f99476c5dd74e235a0877e69be"
+    domain_id_property: "node_idx"
+  cypherbench:
+    hf_repo_id: "megagonlabs/cypherbench"
+    # Verified on 2026-11-26: terrorist_attack dev parity 1442/1442 (1415 exact + 27 tie-proven).
+    pinned_commit_sha: "fd80c26a9f5447e4c9ba952cc70575544117306c"
+    domain_id_property: "eid"
+
+split_governance:
+  dev_graphs:
+    - "micro_lpg"
+    - "cypherbench_terrorist_attack"
+    - "stark_prime"
+  test_graphs:
+    - "cypherbench_art"
+    - "cypherbench_biology"
+    - "cypherbench_company"
+    - "cypherbench_fictional_character"
+    - "cypherbench_flight_accident"
+    - "cypherbench_geography"
+    - "cypherbench_movie"
+    - "cypherbench_nba"
+    - "cypherbench_politics"
+    - "stark_amazon"
+    - "stark_mag"
+
+profiles:
+  micro_lpg:
+    benchmark: "synthetic"
+    volume_name: "kg_vol_micro_lpg"
+    domain_id_property: "eid"
+    neo4j_heap_gib: 1.0
+    neo4j_pagecache_gib: 0.5
+    vector_mmap_gib: 0.1
+    tx_timeout: "10s"
+    tx_total_mem_max: "512M"
+    tx_single_mem_max: "256M"
+    is_test_graph: false
+
+  cypherbench_terrorist_attack:
+    benchmark: "cypherbench"
+    dataset_name: "terrorist_attack"
+    volume_name: "kg_vol_cb_terrorist_attack"
+    domain_id_property: "eid"
+    neo4j_heap_gib: 1.5
+    neo4j_pagecache_gib: 1.0
+    vector_mmap_gib: 0.2
+    tx_timeout: "15s"
+    tx_total_mem_max: "1G"
+    tx_single_mem_max: "512M"
+    is_test_graph: false
+
+  cypherbench_small:
+    benchmark: "cypherbench"
+    volume_name: "kg_vol_cb_generic"
+    domain_id_property: "eid"
+    neo4j_heap_gib: 2.0
+    neo4j_pagecache_gib: 2.0
+    vector_mmap_gib: 0.5
+    tx_timeout: "15s"
+    tx_total_mem_max: "1G"
+    tx_single_mem_max: "512M"
+    is_test_graph: true
+
+  stark_prime:
+    benchmark: "stark"
+    dataset_name: "prime"
+    volume_name: "kg_vol_stark_prime"
+    domain_id_property: "node_idx"
+    neo4j_heap_gib: 3.0
+    neo4j_pagecache_gib: 3.5
+    vector_mmap_gib: 0.8
+    tx_timeout: "15s"
+    tx_total_mem_max: "2G"
+    tx_single_mem_max: "512M"
+    is_test_graph: false
+
+  stark_amazon:
+    benchmark: "stark"
+    dataset_name: "amazon"
+    volume_name: "kg_vol_stark_amazon"
+    domain_id_property: "node_idx"
+    neo4j_heap_gib: 4.0
+    neo4j_pagecache_gib: 6.0
+    vector_mmap_gib: 4.5
+    tx_timeout: "20s"
+    tx_total_mem_max: "2G"
+    tx_single_mem_max: "512M"
+    is_test_graph: true
+
+  stark_mag:
+    benchmark: "stark"
+    dataset_name: "mag"
+    volume_name: "kg_vol_stark_mag"
+    domain_id_property: "node_idx"
+    neo4j_heap_gib: 4.0
+    neo4j_pagecache_gib: 7.0
+    vector_mmap_gib: 6.5
+    tx_timeout: "20s"
+    tx_total_mem_max: "2G"
+    tx_single_mem_max: "512M"
+    is_test_graph: true

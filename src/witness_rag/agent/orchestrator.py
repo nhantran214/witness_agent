@@ -1,0 +1,1268 @@
+"""Verifier-gated Hybrid LPG Retrieval Agent Orchestrator implementing F2 FSM (U6, AE4)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from witness_rag.agent.clause_planner import (
+    RESPONSE_FORMAT as CLAUSE_PLAN_RESPONSE_FORMAT,
+)
+from witness_rag.agent.clause_planner import (
+    ClausePlanningError,
+    build_planning_prompt,
+    is_output_only_clause,
+    parse_clause_plan,
+)
+from witness_rag.agent.fallback import (
+    FallbackWitnessSelector,
+    build_phase1_regime_a_payload_from_workspace,
+    build_phase1_regime_b_payload,
+)
+from witness_rag.cache.sqlite_cache import CacheMode
+from witness_rag.compiler.ast_compiler import AggregatePlanSpec, CompiledQuery
+from witness_rag.contracts.clauses import (
+    Clause,
+    ClauseMode,
+    ClausePlan,
+    ClauseStatus,
+    ClauseType,
+    EntityRef,
+    OperatorName,
+    PlanRevision,
+    QueryRequest,
+    WitnessRerankMode,
+)
+from witness_rag.contracts.trace import (
+    CacheMetadata,
+    LatencyBreakdown,
+    OperatorStepRecord,
+    Phase1RegimeABindings,
+    Phase1RegimeBPool,
+    RetrievalTrace,
+    TokenUsage,
+    WitnessRankTier2Verdict,
+)
+from witness_rag.contracts.witness import (
+    CompletionStatus,
+    Regime,
+    WitnessArtifact,
+)
+from witness_rag.llm.adapter import (
+    CachedListwiseRerankerBackend,
+    LLMAdapter,
+    LLMResponse,
+    TokenAccounting,
+)
+from witness_rag.llm.parser import (
+    PlanRevisionViolationError,
+    ToolCallParseError,
+    ToolCallParser,
+)
+from witness_rag.llm.prompts import (
+    build_static_system_prompt,
+    build_user_query_prompt,
+    compute_prompt_prefix_hash,
+)
+from witness_rag.memory.workspace import CandidatePool, Workspace
+from witness_rag.neo4j.schema_registry import SchemaRepairError, SchemaSymbolRegistry
+from witness_rag.operators.executor import (
+    OperatorExecutionResult,
+    OperatorExecutor,
+    WitnessSubmissionPayload,
+)
+from witness_rag.operators.registry import AggregateProjectInput, OperatorRegistry
+from witness_rag.witness.minimality_audit import (
+    MinimalityAuditReport,
+    audit_witness_minimality,
+)
+from witness_rag.witness.regime_a import (
+    RegimeAPhase1Extractor,
+    close_regime_a_offline,
+)
+from witness_rag.witness.regime_b import close_regime_b_offline_with_audit
+from witness_rag.witness.verifier import (
+    ClauseVerifier,
+    VerificationFeedback,
+    route_regime,
+)
+from witness_rag.witness.witness_rank import ListwiseRerankerBackend
+
+_DB_TOUCHING_OPS: frozenset[OperatorName] = frozenset(
+    {
+        OperatorName.SAMPLE_VALUES,
+        OperatorName.ANCHOR_SEARCH,
+        OperatorName.TYPED_EXPAND,
+        OperatorName.PATTERN_INTERSECT,
+        OperatorName.CHECK_ABSENCE,
+        OperatorName.AGGREGATE_PROJECT,
+        OperatorName.INSPECT_NODES,
+    }
+)
+
+
+_FORCE_AGGREGATE_PROJECT: dict[str, Any] = {
+    "type": "function",
+    "function": {"name": OperatorName.AGGREGATE_PROJECT.value},
+}
+
+
+class AgentBudgetConfig(BaseModel):
+    """Hard execution budget enforced by WitnessAgentOrchestrator (F2, U6)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_steps: int = Field(default=10, ge=1, le=30)
+    max_verifier_rejections: int = Field(default=2, ge=0, le=5)
+    max_plan_revisions: int = Field(default=2, ge=0, le=10)
+    max_parse_retries: int = Field(default=2, ge=0, le=5)
+    max_nodes_touched: int = Field(default=5000, ge=50)
+    max_total_tokens: int = Field(default=32000, ge=1000)
+    # Per-request prompt ceiling (messages + tool schemas), e.g. max_model_len - max_tokens.
+    # None disables context-window management (unbounded API models).
+    max_prompt_tokens: int | None = Field(default=None, ge=1)
+    # PLAN_CLAUSES: "llm" decomposes the question with one structured-output call when the
+    # caller supplies no ClausePlan; "default" starts from a single generic HARD clause.
+    clause_planning: Literal["default", "llm"] = "default"
+    # Regime A compile-first: the first tool turn of an EXACT_TABLE query is constrained to
+    # AGGREGATE_PROJECT so the whole question is written as one AST (guarded by the same
+    # Clause-to-AST / lineage / spot-check verification) instead of a long operator chain.
+    regime_a_compile_first: bool = False
+    max_witness_nodes: int = Field(default=50, ge=5)
+    witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
+
+    def to_contract_rerank_mode(self) -> WitnessRerankMode:
+        if self.witness_rerank_mode == "llm_listwise":
+            return WitnessRerankMode.LLM_LISTWISE
+        return WitnessRerankMode.TIER1_DETERMINISTIC
+
+
+class OrchestratorRunResult(BaseModel):
+    """Complete result bundle emitted by WitnessAgentOrchestrator.run()."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    artifact: WitnessArtifact
+    trace: RetrievalTrace
+    audit_report: MinimalityAuditReport | None = None
+    steps_used: int = Field(default=0, ge=0)
+    verifier_rejections: int = Field(default=0, ge=0)
+    plan_revisions_used: int = Field(default=0, ge=0)
+    parse_failures: int = Field(default=0, ge=0)
+    # Number of LLM requests issued (each is one tool-call attempt).
+    llm_turns: int = Field(default=0, ge=0)
+    total_prompt_tokens: int = Field(default=0, ge=0)
+    total_completion_tokens: int = Field(default=0, ge=0)
+    total_thinking_tokens: int = Field(default=0, ge=0)
+    total_embedding_tokens: int = Field(default=0, ge=0)
+    total_llm_latency_ms: float = Field(default=0.0, ge=0.0)
+    total_db_latency_ms: float = Field(default=0.0, ge=0.0)
+    db_calls: int = Field(default=0, ge=0)
+    cache_hits: int = Field(default=0, ge=0)
+
+
+def _default_clause_plan(request: QueryRequest) -> ClausePlan:
+    """Auto-initialize a minimal single-clause HARD ClausePlan if caller did not supply one."""
+    return ClausePlan(
+        clauses=(
+            Clause(
+                clause_id="c1",
+                type=ClauseType.ANCHOR_ENTITY,
+                mode=ClauseMode.HARD,
+                target_role="primary_target",
+                description=request.query[:240],
+            ),
+        )
+    )
+
+
+ELIDED_OBSERVATION = (
+    "[Earlier observation elided to fit the context window; rely on the latest "
+    "STATE_DIGEST and pool handles.]"
+)
+
+
+def _fit_messages_to_budget(
+    messages: list[dict[str, Any]],
+    *,
+    budget_tokens: int,
+    fixed_tokens: int,
+    count: Callable[[str], int],
+) -> bool:
+    """Elide the oldest observations in place until the prompt fits; False if it cannot.
+
+    Never touches the system prompt, the task prompt (index 0, 1) or the latest message,
+    which carries the current STATE_DIGEST.
+    """
+
+    def _message_tokens(m: dict[str, Any]) -> int:
+        tokens = count(str(m.get("content") or ""))
+        if m.get("tool_calls"):
+            tokens += count(json.dumps(m["tool_calls"]))
+        return tokens
+
+    def _total() -> int:
+        return fixed_tokens + sum(_message_tokens(m) for m in messages)
+
+    idx = 2
+    while _total() > budget_tokens and idx < len(messages) - 1:
+        msg = messages[idx]
+        if msg.get("role") == "user" and msg.get("content") != ELIDED_OBSERVATION:
+            messages[idx] = {**msg, "content": ELIDED_OBSERVATION}
+        idx += 1
+    return _total() <= budget_tokens
+
+
+def _without_redundant_additions(
+    plan: ClausePlan, revision: PlanRevision | None
+) -> PlanRevision | None:
+    """Drop `add_clauses` whose id already exists (models restate the plan on every call)
+    and output-only additions ("return the names", "validate property names") that no
+    operator can ever bind.
+
+    Returns None when nothing is left to apply.
+    """
+    if revision is None:
+        return None
+    existing = {c.clause_id for c in plan.clauses}
+    additions = tuple(
+        c
+        for c in revision.add_clauses
+        if c.clause_id not in existing and not is_output_only_clause(c.type, c.description)
+    )
+    if not additions and not revision.update_clauses:
+        return None
+    if len(additions) == len(revision.add_clauses):
+        return revision
+    return revision.model_copy(update={"add_clauses": additions})
+
+
+def _handle_sort_key(handle: str) -> tuple[str, int]:
+    prefix, _, num = handle.partition("_")
+    return (prefix, int(num) if num.isdigit() else 0)
+
+
+def _lineage_compiled_query(
+    handle: str,
+    workspace: Workspace,
+    handle_to_compiled: Mapping[str, CompiledQuery],
+) -> CompiledQuery | None:
+    """Merge the compiled queries of every ancestor of a submitted pool into one coverage view.
+
+    A pool built by a chain (ANCHOR_SEARCH -> TYPED_EXPAND -> ...) is constrained by all of
+    its derivation steps, not just the last query; Clause-to-AST coverage must see them all.
+    EntityRefs pinned anywhere in the lineage count as actively bound anchors.
+    """
+    by_handle = {n.output_handle: n for n in workspace.provenance_dag.nodes if n.output_handle}
+    seen: set[str] = set()
+    stack = [handle]
+    refs: list[EntityRef] = []
+    while stack:
+        h = stack.pop()
+        if h in seen:
+            continue
+        seen.add(h)
+        node = by_handle.get(h)
+        if node is not None:
+            refs.extend(node.pinned_entities)
+            stack.extend(node.parent_handles)
+    parts = [
+        handle_to_compiled[h]
+        for h in sorted(seen, key=_handle_sort_key)
+        if h in handle_to_compiled
+    ]
+    if not parts:
+        return None
+    for cq in parts:
+        refs.extend(cq.active_entity_refs)
+    last = parts[-1]
+    return CompiledQuery(
+        cypher="\n".join(cq.cypher for cq in parts),
+        params={},
+        compilation_mode=last.compilation_mode,
+        psjs_fallback_mode=any(cq.psjs_fallback_mode for cq in parts),
+        uses_distinct=any(cq.uses_distinct for cq in parts),
+        active_entity_refs=tuple(dict.fromkeys(refs)),
+        active_rel_types=tuple(dict.fromkeys(r for cq in parts for r in cq.active_rel_types)),
+        bound_clause_ids=tuple(dict.fromkeys(c for cq in parts for c in cq.bound_clause_ids)),
+        active_label_pairs=tuple(
+            dict.fromkeys(pair for cq in parts for pair in cq.active_label_pairs)
+        ),
+        has_negation=any(cq.has_negation for cq in parts),
+        has_aggregation=any(cq.has_aggregation for cq in parts),
+        has_attribute_filter=any(cq.has_attribute_filter for cq in parts),
+    )
+
+
+def _deterministic_trace_id(
+    *,
+    query_id: str,
+    db_snapshot_id: str,
+    trajectory_idx: int,
+    seed: int,
+) -> str:
+    digest = hashlib.sha256(
+        f"{query_id}|{db_snapshot_id}|{trajectory_idx}|{seed}".encode()
+    ).hexdigest()[:12]
+    return f"trace-{query_id}-t{trajectory_idx}-{digest}"
+
+
+def _is_timeout_error_code(error_code: str | None, error_message: str | None) -> bool:
+    code = (error_code or "").upper()
+    msg = (error_message or "").lower()
+    return "TX_TIMEOUT" in code or "TIMEOUT" in code or "timed out" in msg or "timeout" in msg
+
+
+def _extract_aggregate_spec(
+    arguments: Mapping[str, Any],
+    workspace: Workspace,
+) -> AggregatePlanSpec | None:
+    try:
+        parsed = AggregateProjectInput.model_validate(dict(arguments))
+    except Exception:
+        return None
+    source_eids: tuple[str, ...] = ()
+    if parsed.source_handle is not None and parsed.source_handle in workspace.pools:
+        source_eids = workspace.get_pool(parsed.source_handle).element_ids()
+    if parsed.plan_spec is not None:
+        spec = parsed.plan_spec
+        if source_eids and not spec.root_element_ids and spec.root_entity_ref is None:
+            spec = spec.model_copy(update={"root_element_ids": source_eids})
+        if parsed.clause_ids and not spec.bound_clause_ids:
+            spec = spec.model_copy(update={"bound_clause_ids": parsed.clause_ids})
+        return spec
+    if parsed.root_label:
+        return AggregatePlanSpec(
+            root_var=parsed.root_var,
+            root_label=parsed.root_label,
+            root_entity_ref=parsed.root_entity_ref,
+            root_element_ids=source_eids,
+            root_filters=parsed.root_filters,
+            hops=parsed.hops,
+            absence_constraints=parsed.absence_constraints,
+            target_var=parsed.target_var,
+            unwind_prop=parsed.unwind_prop,
+            group_by=parsed.group_by,
+            agg_fn=parsed.agg_fn,
+            agg_var=parsed.agg_var,
+            agg_prop=parsed.agg_prop,
+            agg_alias=parsed.agg_alias,
+            return_fields=parsed.return_fields,
+            having_filters=parsed.having_filters,
+            sort_by=parsed.sort_by,
+            sort_dir=parsed.sort_dir,
+            limit=parsed.limit,
+            distinct_entity=parsed.distinct_entity,
+            is_union_plan=parsed.is_union_plan,
+            chained_aggregations=parsed.chained_aggregations,
+            bound_clause_ids=parsed.clause_ids,
+        )
+    return None
+
+
+def _format_verifier_rejection_message(feedback: VerificationFeedback) -> str:
+    payload: dict[str, Any] = {
+        "verifier_accepted": False,
+        "reason_code": feedback.reason_code,
+        "message": feedback.message,
+        "missing_hard_clause_ids": list(feedback.missing_hard_clause_ids),
+        "repair_hints": list(feedback.repair_hints),
+    }
+    if feedback.spot_check_required:
+        payload["spot_check_required"] = True
+        payload["spot_check_hash"] = feedback.spot_check_hash
+        payload["spot_check_sample"] = feedback.spot_check_sample
+    return "[VERIFIER_FEEDBACK]\n" + json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, default=str
+    )
+
+
+class WitnessAgentOrchestrator:
+    """Verifier-gated F2 FSM orchestrator coupling LLM, CISC Executor, Verifier & WitnessClose."""
+
+    def __init__(
+        self,
+        *,
+        llm_adapter: LLMAdapter,
+        executor: OperatorExecutor,
+        verifier: ClauseVerifier,
+        schema_registry: SchemaSymbolRegistry,
+        db_snapshot_id: str,
+        budget: AgentBudgetConfig | None = None,
+        cache_mode: CacheMode = "read_write",
+        tier2_reranker: ListwiseRerankerBackend | None = None,
+        domain_notes: str = "",
+        fallback_selector: FallbackWitnessSelector | None = None,
+        token_counter: Callable[[str], int] | None = None,
+    ) -> None:
+        self.llm_adapter = llm_adapter
+        # Conservative default (~3 chars/token); live runs pass the model's real tokenizer.
+        self.token_counter: Callable[[str], int] = token_counter or (lambda t: (len(t) + 2) // 3)
+        self.executor = executor
+        self.verifier = verifier
+        self.schema_registry = schema_registry
+        self.db_snapshot_id = db_snapshot_id
+        self.budget = budget or AgentBudgetConfig()
+        self.cache_mode: CacheMode = cache_mode
+        self.tier2_reranker = tier2_reranker
+        self.domain_notes = domain_notes
+        self.fallback_selector = fallback_selector or FallbackWitnessSelector()
+
+    def _sync_clause_groundings(
+        self,
+        plan: ClausePlan,
+        workspace: Workspace,
+        exec_result: OperatorExecutionResult,
+    ) -> ClausePlan:
+        """Mark newly bound clauses GROUNDED in `plan` after a successful operator step."""
+        updated = plan
+        bound_ids = set(workspace.witness_ledger.clause_bindings.keys())
+        for cert in workspace.witness_ledger.absence_certificates:
+            bound_ids.add(cert.clause_id)
+        for gw in workspace.witness_ledger.group_witnesses:
+            bound_ids.add(gw.clause_id)
+        for oc in workspace.witness_ledger.optimality_certificates:
+            bound_ids.add(oc.clause_id)
+
+        for clause in plan.clauses:
+            if clause.clause_id not in bound_ids:
+                continue
+            handles = workspace.witness_ledger.clause_bindings.get(clause.clause_id, ())
+            latest_handle = handles[-1] if handles else exec_result.output_handle
+            pinned_for_clause = (
+                exec_result.pinned_entities
+                if (
+                    clause.type == ClauseType.ANCHOR_ENTITY
+                    and len(exec_result.pinned_entities) == 1
+                    and not clause.pinned_entities
+                )
+                else None
+            )
+            if clause.status != ClauseStatus.GROUNDED or (
+                pinned_for_clause is not None and not clause.pinned_entities
+            ):
+                updated = updated.mark_grounded(
+                    clause.clause_id,
+                    bound_handle=latest_handle,
+                    pinned_entities=pinned_for_clause,
+                )
+        return updated
+
+    def _resolve_tier2_backend(
+        self,
+        *,
+        seed: int,
+        trajectory_idx: int,
+    ) -> ListwiseRerankerBackend | None:
+        if self.budget.witness_rerank_mode != "llm_listwise":
+            return None
+        if self.tier2_reranker is not None:
+            return self.tier2_reranker
+        return CachedListwiseRerankerBackend(
+            self.llm_adapter,
+            db_snapshot_id=self.db_snapshot_id,
+            seed=seed,
+            trajectory_idx=trajectory_idx,
+            cache_mode=self.cache_mode,
+        )
+
+    def _resolve_answer_fields(
+        self, pool: CandidatePool, requested: Sequence[str]
+    ) -> tuple[str, ...]:
+        """Keep requested output properties that exist on the pool's labels (default: name)."""
+        labels = pool.labels_present or (None,)
+        kept: list[str] = []
+        for field_name in requested:
+            for lbl in labels:
+                try:
+                    kept.append(self.schema_registry.resolve_property(field_name, label=lbl))
+                    break
+                except SchemaRepairError:
+                    continue
+        return tuple(dict.fromkeys(kept)) or ("name",)
+
+    def _fetch_pool_projection(
+        self, pool: CandidatePool, columns: tuple[str, ...]
+    ) -> dict[str, dict[str, Any]] | None:
+        """Phase 1 DB read of the requested columns for every pool member (None on failure)."""
+        eids = list(pool.element_ids())
+        if not eids:
+            return {}
+        try:
+            res = self.executor.client.hydrate_nodes_by_element_ids(eids, fields=columns)
+        except Exception:
+            return None
+        return {str(r["element_id"]): dict(r.get("props") or {}) for r in res.rows}
+
+    def _close_verified_submission(
+        self,
+        *,
+        trace_id: str,
+        request: QueryRequest,
+        regime_name: Literal["REGIME_A", "REGIME_B"],
+        clause_plan: ClausePlan,
+        workspace: Workspace,
+        submission: WitnessSubmissionPayload,
+        feedback: VerificationFeedback,
+        compiled_query: CompiledQuery | None,
+        plan_spec: AggregatePlanSpec | None,
+        seed: int,
+        trajectory_idx: int,
+    ) -> tuple[
+        WitnessArtifact,
+        MinimalityAuditReport,
+        Phase1RegimeABindings | None,
+        Phase1RegimeBPool | None,
+        WitnessRankTier2Verdict | None,
+        TokenAccounting | None,
+        float,
+        float,
+    ]:
+        t_close_start = time.perf_counter()
+        tier2_verdict: WitnessRankTier2Verdict | None = None
+        tier2_usage: TokenAccounting | None = None
+        witness_rank_ms = 0.0
+
+        if regime_name == "REGIME_A":
+            if submission.empty_verified:
+                phase1_a = build_phase1_regime_a_payload_from_workspace(
+                    table=None,
+                    pool=None,
+                    workspace=workspace,
+                    clause_plan=clause_plan,
+                    collected_nodes=self.executor.collected_nodes,
+                    collected_edges=self.executor.collected_edges,
+                    compiled_query=compiled_query,
+                    max_witness_nodes=self.budget.max_witness_nodes,
+                )
+                eff_status: CompletionStatus | None = CompletionStatus.EMPTY_VERIFIED
+            elif compiled_query is not None and plan_spec is not None:
+                extractor = RegimeAPhase1Extractor(
+                    self.executor.client,
+                    self.schema_registry,
+                    self.executor.compiler,
+                    max_witness_nodes=self.budget.max_witness_nodes,
+                )
+                phase1_a = extractor.extract(
+                    compiled_query=compiled_query,
+                    clause_plan=clause_plan,
+                    plan_spec=plan_spec,
+                    cached_rows=feedback.cached_phase1_rows,
+                    workspace=workspace,
+                    extra_trace_nodes=self.executor.collected_nodes,
+                    extra_trace_edges=self.executor.collected_edges,
+                )
+                eff_status = None
+            else:
+                tbl = (
+                    workspace.get_table(submission.target_handle)
+                    if submission.target_handle and submission.target_handle in workspace.tables
+                    else None
+                )
+                pool = (
+                    workspace.get_pool(submission.target_handle)
+                    if submission.target_handle and submission.target_handle in workspace.pools
+                    else None
+                )
+                projection: dict[str, dict[str, Any]] | None = None
+                columns: tuple[str, ...] = ()
+                if tbl is None and pool is not None:
+                    columns = self._resolve_answer_fields(pool, submission.answer_fields)
+                    projection = self._fetch_pool_projection(pool, columns)
+                phase1_a = build_phase1_regime_a_payload_from_workspace(
+                    table=tbl,
+                    pool=pool,
+                    workspace=workspace,
+                    clause_plan=clause_plan,
+                    collected_nodes=self.executor.collected_nodes,
+                    collected_edges=self.executor.collected_edges,
+                    compiled_query=compiled_query,
+                    max_witness_nodes=self.budget.max_witness_nodes,
+                    pool_projection=projection,
+                    projection_columns=columns,
+                )
+                eff_status = None
+
+            artifact = close_regime_a_offline(
+                trace_id=trace_id,
+                db_snapshot_id=self.db_snapshot_id,
+                clause_plan=clause_plan,
+                phase1=phase1_a,
+                max_witness_nodes=self.budget.max_witness_nodes,
+                completion_status=eff_status,
+            )
+            audit_report = audit_witness_minimality(
+                witness_subgraph=artifact.witness_subgraph,
+                clause_plan=clause_plan,
+                clause_proofs=artifact.clause_proofs,
+                trace_nodes=artifact.minimality_audit.trace_nodes,
+                trace_edges=max(
+                    len(phase1_a.trace_edge_ids),
+                    len(artifact.witness_subgraph.edges),
+                ),
+                max_witness_nodes=self.budget.max_witness_nodes,
+                allow_multiple_derivations=(
+                    not phase1_a.uses_distinct or bool(phase1_a.group_witnesses)
+                ),
+            )
+            close_ms = (time.perf_counter() - t_close_start) * 1000.0
+            return (
+                artifact,
+                audit_report,
+                phase1_a.to_trace_bindings(),
+                None,
+                None,
+                None,
+                close_ms,
+                0.0,
+            )
+
+        # REGIME_B closure
+        target_pool = (
+            workspace.get_pool(submission.target_handle)
+            if submission.target_handle and submission.target_handle in workspace.pools
+            else None
+        )
+        phase1_b = build_phase1_regime_b_payload(
+            pool=None if submission.empty_verified else target_pool,
+            workspace=workspace,
+            clause_plan=clause_plan,
+            collected_nodes=self.executor.collected_nodes,
+            collected_edges=self.executor.collected_edges,
+        )
+        tier2_backend = self._resolve_tier2_backend(
+            seed=seed, trajectory_idx=trajectory_idx
+        )
+        t_rank_start = time.perf_counter()
+        artifact, audit_report = close_regime_b_offline_with_audit(
+            trace_id=trace_id,
+            db_snapshot_id=self.db_snapshot_id,
+            clause_plan=clause_plan,
+            phase1=phase1_b,
+            rerank_mode=self.budget.to_contract_rerank_mode(),
+            query=request.query,
+            tier2_backend=tier2_backend,
+            completion_status=(
+                CompletionStatus.EMPTY_VERIFIED if submission.empty_verified else None
+            ),
+        )
+        witness_rank_ms = (time.perf_counter() - t_rank_start) * 1000.0
+
+        if tier2_backend is not None:
+            if hasattr(tier2_backend, "last_verdict"):
+                tier2_verdict = getattr(tier2_backend, "last_verdict", None)
+            if hasattr(tier2_backend, "last_usage"):
+                tier2_usage = getattr(tier2_backend, "last_usage", None)
+
+        # Spec-based audit computed by the closure itself (never re-audit W* without it).
+        close_ms = (time.perf_counter() - t_close_start) * 1000.0
+        return (
+            artifact,
+            audit_report,
+            None,
+            phase1_b.to_trace_pool(),
+            tier2_verdict,
+            tier2_usage,
+            close_ms,
+            witness_rank_ms,
+        )
+
+    def run(
+        self,
+        request: QueryRequest,
+        *,
+        clause_plan: ClausePlan | None = None,
+        trajectory_idx: int = 0,
+        seed: int = 42,
+        trace_id: str | None = None,
+    ) -> OrchestratorRunResult:
+        """Execute the F2 verifier-gated agent FSM and emit WitnessArtifact + RetrievalTrace."""
+        eff_trace_id = trace_id or _deterministic_trace_id(
+            query_id=request.query_id,
+            db_snapshot_id=self.db_snapshot_id,
+            trajectory_idx=trajectory_idx,
+            seed=seed,
+        )
+
+        # Reset per-trajectory stateful components and lock caller-supplied output_mode (R8).
+        self.executor.reset_trajectory()
+        self.verifier.reset()
+        self.executor.output_mode = request.output_mode
+
+        op_registry = OperatorRegistry(enabled_operators=request.enabled_operators)
+        self.executor.operator_registry = op_registry
+        parser = ToolCallParser(op_registry)
+
+        # Static prefix-cached system prompt (100% deterministic for same snapshot + ops).
+        system_prompt = build_static_system_prompt(
+            self.schema_registry,
+            op_registry,
+            domain_notes=self.domain_notes,
+        )
+        prefix_hash = compute_prompt_prefix_hash(
+            system_prompt,
+            [op.value for op in op_registry.enabled_operators],
+        )
+
+        planning_resp: LLMResponse | None = None
+        planning_error: str | None = None
+        if clause_plan is None and self.budget.clause_planning == "llm":
+            planning_resp = self.llm_adapter.generate(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": build_planning_prompt(request)},
+                ],
+                response_format=CLAUSE_PLAN_RESPONSE_FORMAT,
+                seed=seed,
+                trajectory_idx=trajectory_idx,
+                db_snapshot_id=self.db_snapshot_id,
+                cache_mode=self.cache_mode,
+                prompt_prefix_hash=prefix_hash,
+            )
+            try:
+                clause_plan = parse_clause_plan(planning_resp.content)
+            except ClausePlanningError as exc:
+                planning_error = f"CLAUSE_PLANNING_FAILED: {exc}; using default plan."
+
+        initial_plan = clause_plan if clause_plan is not None else _default_clause_plan(request)
+        active_plan = initial_plan
+        regime_name = route_regime(request, initial_plan)
+        regime_enum = Regime.REGIME_A if regime_name == "REGIME_A" else Regime.REGIME_B
+
+        compile_first = (
+            self.budget.regime_a_compile_first
+            and regime_name == "REGIME_A"
+            and OperatorName.AGGREGATE_PROJECT in op_registry.enabled_operators
+        )
+
+        workspace = Workspace(db_snapshot_id=self.db_snapshot_id)
+        tool_schemas = op_registry.get_tool_schemas()
+        tool_schema_tokens = self.token_counter(json.dumps(tool_schemas))
+
+        initial_digest = workspace.build_state_digest(
+            clause_plan=active_plan,
+            max_steps=self.budget.max_steps,
+        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": build_user_query_prompt(
+                    request,
+                    clause_plan=active_plan,
+                    state_digest=initial_digest,
+                    compile_first=compile_first,
+                ),
+            },
+        ]
+
+        steps_used = 0
+        verifier_rejections = 0
+        plan_revisions_used = 0
+        parse_failures = 0
+        consecutive_parse_failures = 0
+        llm_turns = 0
+        spot_check_triggered = False
+
+        total_prompt_tokens = 0
+        total_completion_tokens = 0
+        total_thinking_tokens = 0
+        total_embedding_tokens = 0
+        total_llm_latency_ms = 0.0
+        total_db_latency_ms = 0.0
+        total_vector_latency_ms = 0.0
+        db_calls = 0
+        cache_hits = 0
+        cache_misses = 0
+
+        timeout_errors = 0
+        successful_db_ops = 0
+
+        step_records: list[OperatorStepRecord] = []
+        error_diagnostics: list[str] = []
+        if planning_error is not None:
+            error_diagnostics.append(planning_error)
+        if planning_resp is not None:
+            llm_turns += 1
+            total_prompt_tokens += planning_resp.usage.prompt_tokens
+            total_completion_tokens += planning_resp.usage.completion_tokens
+            total_thinking_tokens += planning_resp.usage.thinking_tokens
+            total_llm_latency_ms += planning_resp.usage.llm_latency_ms
+            if planning_resp.usage.cache_hit:
+                cache_hits += 1
+            else:
+                cache_misses += 1
+
+        last_compiled_query: CompiledQuery | None = None
+        last_plan_spec: AggregatePlanSpec | None = None
+        handle_to_compiled: dict[str, CompiledQuery] = {}
+        handle_to_spec: dict[str, AggregatePlanSpec] = {}
+
+        final_artifact: WitnessArtifact | None = None
+        audit_report: MinimalityAuditReport | None = None
+        phase1_a_bindings: Phase1RegimeABindings | None = None
+        phase1_b_pool: Phase1RegimeBPool | None = None
+        tier2_verdict: WitnessRankTier2Verdict | None = None
+        witness_close_ms = 0.0
+        witness_rank_ms = 0.0
+        forced_failure_status: CompletionStatus | None = None
+
+        # Safety ceiling on total loop turns (covers parse retries without infinite loops).
+        max_loop_turns = self.budget.max_steps + (self.budget.max_parse_retries + 2) * 4
+        loop_turns = 0
+
+        while steps_used < self.budget.max_steps and loop_turns < max_loop_turns:
+            loop_turns += 1
+
+            # Check token & touched-node ceilings before issuing the next LLM call.
+            total_llm_toks = total_prompt_tokens + total_completion_tokens + total_thinking_tokens
+            nodes_touched = len(workspace.provenance_dag.all_touched_element_ids())
+            if (
+                total_llm_toks >= self.budget.max_total_tokens
+                or nodes_touched >= self.budget.max_nodes_touched
+            ):
+                error_diagnostics.append(
+                    f"Budget cap reached: tokens={total_llm_toks}/{self.budget.max_total_tokens}, "
+                    f"nodes_touched={nodes_touched}/{self.budget.max_nodes_touched}."
+                )
+                forced_failure_status = CompletionStatus.PARTIAL_BUDGET_EXHAUSTED
+                break
+
+            if self.budget.max_prompt_tokens is not None and not _fit_messages_to_budget(
+                messages,
+                budget_tokens=self.budget.max_prompt_tokens,
+                fixed_tokens=tool_schema_tokens,
+                count=self.token_counter,
+            ):
+                error_diagnostics.append(
+                    "Context window exhausted: prompt cannot fit "
+                    f"max_prompt_tokens={self.budget.max_prompt_tokens} even after eliding "
+                    "earlier observations."
+                )
+                forced_failure_status = CompletionStatus.PARTIAL_BUDGET_EXHAUSTED
+                break
+
+            llm_resp = self.llm_adapter.generate(
+                messages,
+                tools=tool_schemas,
+                tool_choice=(
+                    _FORCE_AGGREGATE_PROJECT if compile_first and loop_turns == 1 else None
+                ),
+                seed=seed,
+                trajectory_idx=trajectory_idx,
+                db_snapshot_id=self.db_snapshot_id,
+                cache_mode=self.cache_mode,
+                prompt_prefix_hash=prefix_hash,
+            )
+            llm_turns += 1
+            total_prompt_tokens += llm_resp.usage.prompt_tokens
+            total_completion_tokens += llm_resp.usage.completion_tokens
+            total_thinking_tokens += llm_resp.usage.thinking_tokens
+            total_embedding_tokens += llm_resp.usage.embedding_tokens
+            total_llm_latency_ms += llm_resp.usage.llm_latency_ms
+            if llm_resp.usage.cache_hit:
+                cache_hits += 1
+            else:
+                cache_misses += 1
+
+            # 1. Strict tool-call parsing with up to `max_parse_retries` schema-repair turns.
+            try:
+                parsed_call = parser.parse_response(
+                    tool_calls=llm_resp.tool_calls,
+                    content=llm_resp.content,
+                )
+                consecutive_parse_failures = 0
+            except ToolCallParseError as exc:
+                parse_failures += 1
+                consecutive_parse_failures += 1
+                error_diagnostics.append(f"PARSE_ERROR[{exc.error_code}]: {exc}")
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": llm_resp.content or json.dumps(list(llm_resp.tool_calls)),
+                    }
+                )
+                if consecutive_parse_failures > self.budget.max_parse_retries:
+                    forced_failure_status = CompletionStatus.LLM_PARSE_FAILURE
+                    break
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[PARSE_ERROR code={exc.error_code}] {exc.repair_message} "
+                            f"(retry {consecutive_parse_failures}/{self.budget.max_parse_retries})"
+                        ),
+                    }
+                )
+                continue
+
+            # The schema-constrained compile-first turn runs on an empty workspace, yet models
+            # still fill `source_handle` (e.g. 's_0'); a dangling handle there is noise.
+            if (
+                compile_first
+                and loop_turns == 1
+                and parsed_call.operator == OperatorName.AGGREGATE_PROJECT
+                and parsed_call.arguments.get("source_handle")
+                and not workspace.has_handle(str(parsed_call.arguments["source_handle"]))
+            ):
+                parsed_call = parsed_call.model_copy(
+                    update={"arguments": {**parsed_call.arguments, "source_handle": None}}
+                )
+
+            # Record valid assistant tool-call message.
+            if llm_resp.tool_calls:
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": llm_resp.content,
+                        "tool_calls": list(llm_resp.tool_calls),
+                    }
+                )
+            else:
+                messages.append({"role": "assistant", "content": llm_resp.content})
+
+            # 2. Inline plan_revision (0 extra steps). A revision never blocks the operator:
+            #    redundant re-declarations are no-ops, and invalid revisions (HARD -> SOFT
+            #    downgrade, unknown ids, revision budget exhausted) are ignored with a warning,
+            #    so the plan stays monotone while the agent keeps making progress.
+            applied_revision = None
+            revision_warning: str | None = None
+            effective_revision = _without_redundant_additions(
+                active_plan, parsed_call.plan_revision
+            )
+            if effective_revision is not None:
+                if plan_revisions_used >= self.budget.max_plan_revisions:
+                    code = "PLAN_REVISION_BUDGET_EXCEEDED"
+                    detail = (
+                        f"Plan revision limit reached "
+                        f"({plan_revisions_used}/{self.budget.max_plan_revisions})."
+                    )
+                else:
+                    code = None
+                    detail = ""
+                    try:
+                        active_plan = parser.apply_plan_revision(active_plan, effective_revision)
+                        plan_revisions_used += 1
+                        applied_revision = effective_revision
+                    except (PlanRevisionViolationError, ValueError) as exc:
+                        code = (
+                            exc.error_code
+                            if isinstance(exc, PlanRevisionViolationError)
+                            else "INVALID_PLAN_REVISION"
+                        )
+                        detail = str(exc)
+                if code is not None:
+                    error_diagnostics.append(f"{code}: {detail}")
+                    revision_warning = (
+                        f"[PLAN_REVISION_IGNORED code={code}] {detail} The operator was still "
+                        "executed with the unchanged plan. HARD clauses can never become SOFT; "
+                        "omit plan_revision unless the plan really needs to change."
+                    )
+            if revision_warning is not None:
+                messages.append({"role": "user", "content": revision_warning})
+
+            # 3. Execute operator cleanly (catching raw TimeoutError as well as sandbox timeouts).
+            op_enum = parsed_call.operator
+            try:
+                exec_result = self.executor.execute(
+                    op_enum,
+                    parsed_call.arguments,
+                    workspace,
+                    clause_plan=active_plan,
+                    max_steps=self.budget.max_steps,
+                )
+            except TimeoutError as exc:
+                timeout_errors += 1
+                steps_used += 1
+                db_calls += 1
+                err_msg = f"Neo4j query timed out: {exc}"
+                error_diagnostics.append(f"RUNTIME_LIMIT:TX_TIMEOUT: {err_msg}")
+                step_records.append(
+                    OperatorStepRecord(
+                        step_index=steps_used,
+                        operator=op_enum,
+                        arguments=dict(parsed_call.arguments),
+                        plan_revision=applied_revision,
+                        observation_summary=err_msg,
+                        error_code="RUNTIME_LIMIT:TX_TIMEOUT",
+                    )
+                )
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"[OPERATOR_ERROR code=RUNTIME_LIMIT:TX_TIMEOUT] {err_msg}. "
+                            "Narrow anchors or filters before retrying."
+                        ),
+                    }
+                )
+                continue
+
+            steps_used += 1
+            workspace = exec_result.workspace
+            total_db_latency_ms += exec_result.db_latency_ms
+            total_vector_latency_ms += exec_result.vector_latency_ms
+            if op_enum in _DB_TOUCHING_OPS and not exec_result.memoized:
+                db_calls += 1
+
+            if not exec_result.ok and _is_timeout_error_code(
+                exec_result.error_code, exec_result.error_message
+            ):
+                timeout_errors += 1
+                error_diagnostics.append(
+                    f"{exec_result.error_code}: {exec_result.error_message}"
+                )
+            elif exec_result.ok and op_enum in _DB_TOUCHING_OPS:
+                successful_db_ops += 1
+
+            if exec_result.ok:
+                active_plan = self._sync_clause_groundings(active_plan, workspace, exec_result)
+                if exec_result.compiled_query is not None:
+                    last_compiled_query = exec_result.compiled_query
+                    if exec_result.output_handle is not None:
+                        handle_to_compiled[exec_result.output_handle] = (
+                            exec_result.compiled_query
+                        )
+                if op_enum == OperatorName.AGGREGATE_PROJECT:
+                    agg_spec = _extract_aggregate_spec(parsed_call.arguments, workspace)
+                    if agg_spec is not None:
+                        last_plan_spec = agg_spec
+                        if exec_result.output_handle is not None:
+                            handle_to_spec[exec_result.output_handle] = agg_spec
+
+            step_rec = exec_result.to_step_record(
+                step_index=steps_used,
+                arguments=parsed_call.arguments,
+            )
+            if applied_revision is not None and step_rec.plan_revision is None:
+                step_rec = step_rec.model_copy(update={"plan_revision": applied_revision})
+            step_records.append(step_rec)
+
+            # 4. Gate SUBMIT_WITNESS through deterministic ClauseVerifier.
+            if (
+                op_enum == OperatorName.SUBMIT_WITNESS
+                and exec_result.ok
+                and exec_result.submission_payload is not None
+            ):
+                submission = exec_result.submission_payload
+                lineage_compiled = (
+                    _lineage_compiled_query(
+                        submission.target_handle, workspace, handle_to_compiled
+                    )
+                    # Pools and tables alike: a table seeded from a source pool is constrained
+                    # by that pool's whole derivation chain.
+                    if submission.target_handle
+                    and (
+                        submission.target_handle in workspace.pools
+                        or submission.target_handle in handle_to_compiled
+                    )
+                    else None
+                )
+                sub_compiled = (
+                    exec_result.compiled_query
+                    or lineage_compiled
+                    or (
+                        handle_to_compiled.get(submission.target_handle)
+                        if submission.target_handle
+                        else None
+                    )
+                    or last_compiled_query
+                )
+                sub_spec = (
+                    submission.compiled_plan_spec
+                    or (
+                        handle_to_spec.get(submission.target_handle)
+                        if submission.target_handle
+                        else None
+                    )
+                    or last_plan_spec
+                )
+                phase1_rows = (
+                    workspace.get_table(submission.target_handle).rows
+                    if submission.target_handle and submission.target_handle in workspace.tables
+                    else None
+                )
+
+                feedback = self.verifier.verify(
+                    request=request,
+                    clause_plan=active_plan,
+                    workspace=workspace,
+                    submission=submission,
+                    compiled_query=sub_compiled,
+                    phase1_rows=phase1_rows,
+                )
+
+                if feedback.accepted:
+                    (
+                        final_artifact,
+                        audit_report,
+                        phase1_a_bindings,
+                        phase1_b_pool,
+                        tier2_verdict,
+                        tier2_usage,
+                        witness_close_ms,
+                        witness_rank_ms,
+                    ) = self._close_verified_submission(
+                        trace_id=eff_trace_id,
+                        request=request,
+                        regime_name=regime_name,
+                        clause_plan=active_plan,
+                        workspace=workspace,
+                        submission=submission,
+                        feedback=feedback,
+                        compiled_query=sub_compiled,
+                        plan_spec=sub_spec,
+                        seed=seed,
+                        trajectory_idx=trajectory_idx,
+                    )
+                    if tier2_usage is not None:
+                        total_prompt_tokens += tier2_usage.prompt_tokens
+                        total_completion_tokens += tier2_usage.completion_tokens
+                        total_thinking_tokens += tier2_usage.thinking_tokens
+                        total_embedding_tokens += tier2_usage.embedding_tokens
+                        total_llm_latency_ms += tier2_usage.llm_latency_ms
+                        if tier2_usage.cache_hit:
+                            cache_hits += 1
+                        else:
+                            cache_misses += 1
+                    break
+
+                # Verifier rejected submission.
+                verifier_rejections += 1
+                if feedback.spot_check_required:
+                    spot_check_triggered = True
+                error_diagnostics.append(
+                    f"VERIFIER_REJECTED[{feedback.reason_code}]: {feedback.message}"
+                )
+                if (
+                    feedback.reason_code == "MAX_REJECTIONS_EXCEEDED"
+                    or verifier_rejections > self.budget.max_verifier_rejections
+                ):
+                    forced_failure_status = CompletionStatus.PARTIAL_BUDGET_EXHAUSTED
+                    break
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": _format_verifier_rejection_message(feedback),
+                    }
+                )
+                continue
+
+            # Regular operator observation -> append to conversation history.
+            messages.append({"role": "user", "content": exec_result.observation_text})
+
+        # 5. Graceful fallback whenever loop exited without an accepted SUBMIT_WITNESS.
+        if final_artifact is None:
+            if forced_failure_status == CompletionStatus.LLM_PARSE_FAILURE:
+                failure_status = CompletionStatus.LLM_PARSE_FAILURE
+            elif timeout_errors > 0 and successful_db_ops == 0:
+                failure_status = CompletionStatus.TIMEOUT_FALLBACK
+            elif forced_failure_status is not None:
+                failure_status = forced_failure_status
+            else:
+                failure_status = CompletionStatus.PARTIAL_BUDGET_EXHAUSTED
+
+            t_fb_start = time.perf_counter()
+            tier2_backend = self._resolve_tier2_backend(
+                seed=seed, trajectory_idx=trajectory_idx
+            )
+            fb_res = self.fallback_selector.select_and_close(
+                trace_id=eff_trace_id,
+                db_snapshot_id=self.db_snapshot_id,
+                output_mode=request.output_mode,
+                regime=regime_name,
+                clause_plan=active_plan,
+                workspace=workspace,
+                collected_nodes=self.executor.collected_nodes,
+                collected_edges=self.executor.collected_edges,
+                failure_status=failure_status,
+                compiled_query=last_compiled_query,
+                max_witness_nodes=self.budget.max_witness_nodes,
+                rerank_mode=self.budget.to_contract_rerank_mode(),
+                query=request.query,
+                tier2_backend=tier2_backend,
+            )
+            witness_close_ms = (time.perf_counter() - t_fb_start) * 1000.0
+            final_artifact = fb_res.artifact
+            audit_report = fb_res.audit_report
+            phase1_a_bindings = fb_res.phase1_regime_a
+            phase1_b_pool = fb_res.phase1_regime_b
+            tier2_verdict = fb_res.tier2_verdict
+            if tier2_backend is not None and hasattr(tier2_backend, "last_usage"):
+                t2_u = getattr(tier2_backend, "last_usage", None)
+                if isinstance(t2_u, TokenAccounting):
+                    total_prompt_tokens += t2_u.prompt_tokens
+                    total_completion_tokens += t2_u.completion_tokens
+                    total_thinking_tokens += t2_u.thinking_tokens
+                    total_embedding_tokens += t2_u.embedding_tokens
+                    total_llm_latency_ms += t2_u.llm_latency_ms
+                    if t2_u.cache_hit:
+                        cache_hits += 1
+                    else:
+                        cache_misses += 1
+
+        trace = RetrievalTrace(
+            trace_id=eff_trace_id,
+            db_snapshot_id=self.db_snapshot_id,
+            request=request,
+            output_mode=request.output_mode,
+            regime=regime_enum,
+            completion_status=final_artifact.completion_status,
+            initial_plan=initial_plan,
+            final_plan=active_plan,
+            steps=tuple(step_records),
+            provenance_dag=workspace.provenance_dag.to_snapshot(),
+            phase1_regime_a=phase1_a_bindings,
+            phase1_regime_b=phase1_b_pool,
+            witness_rank_tier2=tier2_verdict,
+            final_artifact=final_artifact,
+            cache_metadata=CacheMetadata(
+                cache_mode=self.cache_mode,
+                model_id=self.llm_adapter.model_id,
+                seed=seed,
+                trajectory_idx=trajectory_idx,
+                cache_hits=cache_hits,
+                cache_misses=cache_misses,
+                prompt_prefix_hash=prefix_hash,
+            ),
+            token_usage=TokenUsage(
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                thinking_tokens=total_thinking_tokens,
+                embedding_tokens=total_embedding_tokens,
+            ),
+            latency_ms=LatencyBreakdown(
+                llm_ms=round(total_llm_latency_ms, 3),
+                db_ms=round(total_db_latency_ms, 3),
+                vector_ms=round(total_vector_latency_ms, 3),
+                witness_close_ms=round(witness_close_ms, 3),
+                witness_rank_ms=round(witness_rank_ms, 3),
+            ),
+            verifier_rejections=verifier_rejections,
+            spot_check_triggered=spot_check_triggered,
+            error_diagnostics=tuple(error_diagnostics),
+        )
+
+        return OrchestratorRunResult(
+            artifact=final_artifact,
+            trace=trace,
+            audit_report=audit_report,
+            steps_used=steps_used,
+            verifier_rejections=verifier_rejections,
+            plan_revisions_used=plan_revisions_used,
+            parse_failures=parse_failures,
+            llm_turns=llm_turns,
+            total_prompt_tokens=total_prompt_tokens,
+            total_completion_tokens=total_completion_tokens,
+            total_thinking_tokens=total_thinking_tokens,
+            total_embedding_tokens=total_embedding_tokens,
+            total_llm_latency_ms=round(total_llm_latency_ms, 3),
+            total_db_latency_ms=round(total_db_latency_ms, 3),
+            db_calls=db_calls,
+            cache_hits=cache_hits,
+        )

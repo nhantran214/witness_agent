@@ -1,0 +1,22 @@
+# Neo4j 2026.10.2 Community Edition hardened for Hybrid LPG Witness Agent (KTD1, R3, R14).
+# Includes ONLY version-matched APOC Core with minimal read-only allowlist and file I/O disabled.
+FROM neo4j:2026.10.2-community
+
+# Copy the bundled version-matched APOC Core JAR from /var/lib/neo4j/labs into plugins.
+RUN set -eux; \
+    mkdir -p /var/lib/neo4j/plugins /var/lib/neo4j/conf; \
+    cp /var/lib/neo4j/labs/apoc-*-core.jar /var/lib/neo4j/plugins/; \
+    printf '%s\n' \
+      'apoc.import.file.enabled=false' \
+      'apoc.export.file.enabled=false' \
+      > /var/lib/neo4j/conf/apoc.conf; \
+    chown -R neo4j:neo4j /var/lib/neo4j/plugins /var/lib/neo4j/conf/apoc.conf
+
+# Hard security defaults (non-overridable safety posture).
+ENV NEO4J_dbms_security_allow__csv__import__from__file__urls=false \
+    NEO4J_dbms_security_procedures_allowlist=apoc.coll.*,apoc.text.*,apoc.map.*,apoc.meta.schema,apoc.meta.stats,apoc.convert.*,db.index.fulltext.queryNodes,db.index.fulltext.queryRelationships \
+    NEO4J_dbms_security_procedures_unrestricted=none \
+    NEO4J_server_bolt_listen__address=0.0.0.0:7687 \
+    NEO4J_server_http_listen__address=0.0.0.0:7474
+
+STOPSIGNAL SIGTERM
