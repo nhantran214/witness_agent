@@ -762,7 +762,7 @@ def test_aggregate_unbound_names_resolve_to_target_properties() -> None:
                     dst_label="SideEffect",
                 ),
             ),
-            target_var="s",
+            target_var="d",
             group_by=("name",),
             agg_fn="COUNT",
             agg_var="side_effect_count",
@@ -772,7 +772,8 @@ def test_aggregate_unbound_names_resolve_to_target_properties() -> None:
         )
     )
     ret = q.cypher.split("RETURN", 1)[1]
-    assert re.search(r"s\.`?name`? AS `?name`?", ret)
+    assert re.search(r"d\.`?name`? AS `?name`?", ret)
+    # The alias-like agg_var falls back to the ungrouped node that has the property.
     assert re.search(r"count\(DISTINCT s\.`?severity`?\)", ret)
     assert "side_effect_count." not in q.cypher
     assert "ORDER BY `side_effect_count`" in q.cypher or "ORDER BY side_effect_count" in q.cypher
@@ -811,7 +812,8 @@ def test_aggregate_unbound_target_var_falls_back_to_last_bound_node() -> None:
         )
     )
     assert "n0" not in q.cypher
-    assert re.search(r"count\(DISTINCT effect\.`?name`?\)", q.cypher)
+    # Counting an identity property counts the entities themselves.
+    assert "count(DISTINCT effect)" in q.cypher
 
     no_hops = comp.compile_aggregate_project(
         AggregatePlanSpec(root_var="drug", root_label="Drug", return_fields=("name",))

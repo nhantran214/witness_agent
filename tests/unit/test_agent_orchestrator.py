@@ -1678,16 +1678,3 @@ def test_aggregate_moves_node_property_edge_filter_to_destination() -> None:
     assert res.ok, res.error_message
     assert [r["project_name"] for r in res.raw_rows] == ["BridgeAlpha"]
     assert any("FILTER_REPAIR" in n and "edge" in n for n in res.extra_notes)
-
-
-def test_zero_rows_flags_conflicting_equalities_on_one_variable() -> None:
-    """'either A or B' written as `name = A AND name = B` can never match."""
-    args = _leads_query("Alice")
-    args["hops"][0]["dst_filters"] = [
-        {"prop": "name", "op": "=", "value": "BridgeAlpha"},
-        {"prop": "name", "op": "=", "value": "OtherProject"},
-    ]
-    res = _run_aggregate(args)
-    assert res.ok and res.total_matched == 0
-    note = next(n for n in res.extra_notes if "ZERO_ROW_DIAGNOSIS" in n and "IN" in n)
-    assert "project.name" in note

@@ -26,10 +26,12 @@ from witness_rag.contracts.clauses import (
     ClausePlan,
     ClauseStatus,
     ClauseType,
+    EntityRef,
     OperatorName,
     OutputMode,
     QueryRequest,
 )
+from witness_rag.contracts.cues import has_aggregation_cue
 from witness_rag.memory.workspace import Workspace
 from witness_rag.neo4j.schema_registry import SchemaSymbolRegistry
 from witness_rag.operators.executor import GraphQueryClient, WitnessSubmissionPayload
@@ -380,6 +382,22 @@ class ClauseVerifier:
             (self._norm_label_safe(ref.label), str(ref.domain_id))
             for ref in compiled.active_entity_refs
         }
+        # An equality / IN filter on the entity's label and name (or domain id) binds exactly
+        # the same node as its EntityRef.
+        filter_keys: set[tuple[str, str]] = set()
+        for label, prop, value in compiled.equality_bindings:
+            values = value if isinstance(value, list | tuple) else (value,)
+            for v in values:
+                filter_keys.add((self._norm_label_safe(label), f"{prop}={str(v).strip().lower()}"))
+
+        def ref_is_bound(ref: EntityRef) -> bool:
+            label = self._norm_label_safe(ref.label)
+            if (label, str(ref.domain_id)) in active_ref_keys:
+                return True
+            name = (ref.canonical_name or "").strip().lower()
+            return (name != "" and (label, f"name={name}") in filter_keys) or (
+                label, f"{self.registry.domain_id_property}={str(ref.domain_id).lower()}"
+            ) in filter_keys
 
         for clause in clause_plan.clauses:
             if clause.mode != ClauseMode.HARD:
@@ -387,8 +405,7 @@ class ClauseVerifier:
 
             # 1. Every pinned EntityRef in ClausePlan must be actively bound in CompiledQuery.
             for ref in clause.pinned_entities:
-                ref_key = (self._norm_label_safe(ref.label), str(ref.domain_id))
-                if ref_key not in active_ref_keys:
+                if not ref_is_bound(ref):
                     if clause.clause_id not in missing:
                         missing.append(clause.clause_id)
                     hints.append(
@@ -625,6 +642,26 @@ class ClauseVerifier:
             )
 
         # 3. Regime A Dual Anti-"Executing-Yet-Wrong-Rows" Guardrails.
+        if (
+            regime == "REGIME_A"
+            and compiled_query is not None
+            and compiled_query.has_aggregation
+            and not any(c.type == ClauseType.AGGREGATION_ORDER for c in clause_plan.clauses)
+            and not has_aggregation_cue(request.query)
+        ):
+            # Reverse coverage: every AST construct must be licensed by the question.
+            return self._reject(
+                regime=regime,
+                reason_code="UNREQUESTED_AGGREGATION",
+                message=(
+                    "The table aggregates (count/min/max/...) but neither the question nor any "
+                    "clause asks for an aggregate."
+                ),
+                repair_hints=(
+                    "Re-run AGGREGATE_PROJECT without agg_fn, agg_prop and group_by and return "
+                    "only the asked fields (rows are already DISTINCT), then submit that table.",
+                ),
+            )
         if regime == "REGIME_A" and compiled_query is not None:
             # Guardrail (a): Deterministic Clause-to-AST coverage check (0 LLM).
             dropped_ids, ast_hints = self._check_clause_to_ast_coverage(

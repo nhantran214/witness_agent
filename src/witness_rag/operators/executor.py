@@ -128,6 +128,13 @@ class WitnessSubmissionPayload(BaseModel):
     psjs_fallback_mode: bool = False
 
 
+_SCHEMA_ERROR_HINTS = {
+    # AST-shape errors: the message already says how to rewrite the single call.
+    "DEGENERATE_AGGREGATION": "Rewrite this one AGGREGATE_PROJECT call as the error describes.",
+    "INVALID_MATCH_ANY": "Rewrite this one AGGREGATE_PROJECT call as the error describes.",
+}
+
+
 @dataclass(frozen=True)
 class OperatorExecutionResult:
     """Structured internal execution record stored in WorkingMemory / ProvenanceDAG."""
@@ -165,6 +172,8 @@ class OperatorExecutionResult:
     observation_text: str = ""
     observation_tokens: int = 0
     data: dict[str, Any] = field(default_factory=dict)
+    # AGGREGATE_PROJECT: the spec actually compiled, after deterministic repairs.
+    plan_spec: AggregatePlanSpec | None = None
 
     def to_step_record(
         self,
@@ -502,7 +511,9 @@ class OperatorExecutor:
                 error_code=exc.error_code,
                 error_message=str(exc),
                 repair_suggestions=exc.suggestions,
-                repair_hint="Use SCHEMA_INSPECT or one of the suggested schema symbols.",
+                repair_hint=_SCHEMA_ERROR_HINTS.get(
+                    exc.error_code, "Use SCHEMA_INSPECT or one of the suggested schema symbols."
+                ),
                 plan_revision=plan_rev,
                 clause_plan=clause_plan,
                 max_steps=max_steps,
@@ -1924,6 +1935,159 @@ class OperatorExecutor:
             return spec, notes
         return spec.model_copy(update={"hops": tuple(new_hops)}), notes
 
+    def _entity_ref_exists(self, ref: EntityRef) -> bool | None:
+        try:
+            label = self.registry.resolve_label(ref.label)
+        except SchemaRepairError:
+            return False
+        return self._value_exists(
+            label, PropertyFilter(prop=self.compiler.domain_id_prop, value=str(ref.domain_id))
+        )
+
+    def _ref_as_filter(
+        self, ref: EntityRef, var: str, notes: list[str]
+    ) -> tuple[PropertyFilter, ...]:
+        """Replace an EntityRef whose domain id is not in the graph by its name, if any."""
+        has_name = self.registry.label_has_property(ref.label, "name") is not False
+        name = (ref.canonical_name or "").strip()
+        if name and has_name:
+            notes.append(
+                f"[ENTITY_REF_REPAIR] {ref.label} id {ref.domain_id!r} does not exist; "
+                f"matching {var}.name = {name!r} instead (copy ids only from observations)."
+            )
+            return (PropertyFilter(prop="name", value=name),)
+        notes.append(
+            f"[ENTITY_REF_REPAIR] {ref.label} id {ref.domain_id!r} does not exist and was "
+            f"dropped from {var}."
+        )
+        return ()
+
+    def _repair_entity_refs(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """Schema-constrained decoding makes models fill `*_entity_ref` with invented ids
+        (`'name'`, `'12345'`, the entity name); an id that matches no node becomes a name
+        filter so the AST keeps its meaning instead of silently returning 0 rows."""
+        notes: list[str] = []
+        update: dict[str, Any] = {}
+        ref = spec.root_entity_ref
+        if ref is not None and self._entity_ref_exists(ref) is False:
+            update["root_entity_ref"] = None
+            update["root_filters"] = (
+                *spec.root_filters, *self._ref_as_filter(ref, spec.root_var, notes)
+            )
+        new_hops = []
+        for hop in spec.hops:
+            href = hop.dst_entity_ref
+            if href is not None and self._entity_ref_exists(href) is False:
+                hop = hop.model_copy(update={
+                    "dst_entity_ref": None,
+                    "dst_label": hop.dst_label or href.label,
+                    "dst_filters": (*hop.dst_filters, *self._ref_as_filter(href, hop.dst_var,
+                                                                          notes)),
+                })
+            new_hops.append(hop)
+        if not notes:
+            return spec, ()
+        update["hops"] = tuple(new_hops)
+        return spec.model_copy(update=update), tuple(notes)
+
+    @staticmethod
+    def _merge_conflicting_equalities(
+        spec: AggregatePlanSpec,
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """`v.p = A AND v.p = B` can never match one node: read it as `v.p IN [A, B]`."""
+        notes: list[str] = []
+
+        def merge(var: str, filters: tuple[PropertyFilter, ...]) -> tuple[PropertyFilter, ...]:
+            values: dict[str, list[Any]] = {}
+            for f in filters:
+                if f.op == "=" and not f.is_date:
+                    bucket = values.setdefault(f.prop, [])
+                    if f.value not in bucket:
+                        bucket.append(f.value)
+            conflicting = {p for p, vals in values.items() if len(vals) > 1}
+            if not conflicting:
+                return filters
+            out = [f for f in filters if not (f.op == "=" and f.prop in conflicting)]
+            for prop in sorted(conflicting):
+                vals = values[prop]
+                out.append(PropertyFilter(prop=prop, op="IN", value=list(vals)))
+                notes.append(
+                    f"[FILTER_REPAIR] {var}.{prop} cannot equal {len(vals)} values at once; "
+                    f"read as either/or: {var}.{prop} IN {vals!r}. For 'both A and B' use one "
+                    "hop per entity instead."
+                )
+            return tuple(out)
+
+        root_filters = merge(spec.root_var, spec.root_filters)
+        hops = tuple(
+            hop.model_copy(update={"dst_filters": merge(hop.dst_var, hop.dst_filters)})
+            for hop in spec.hops
+        )
+        if not notes:
+            return spec, ()
+        return spec.model_copy(update={"root_filters": root_filters, "hops": hops}), tuple(notes)
+
+    @staticmethod
+    def _merge_duplicate_hops(
+        spec: AggregatePlanSpec,
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """Drop a hop identical to an earlier one (same source, relationship, direction, label
+        and filters) and point its variables at the original. Mandatory hops share one MATCH
+        clause, where a verbatim copy would otherwise demand a second, distinct edge."""
+        if spec.match_any:
+            return spec, ()
+
+        def signature(hop: Any) -> tuple[Any, ...]:
+            return (
+                hop.src_var, hop.rel_type, hop.direction, hop.src_label, hop.dst_label,
+                hop.optional, hop.dst_entity_ref,
+                frozenset(f.model_dump_json() for f in hop.dst_filters),
+                frozenset(f.model_dump_json() for f in hop.edge_filters),
+            )
+
+        rename: dict[str, str] = {}
+        kept: list[Any] = []
+        seen: dict[tuple[Any, ...], Any] = {}
+        for hop in spec.hops:
+            if hop.src_var in rename:
+                hop = hop.model_copy(update={"src_var": rename[hop.src_var]})
+            original = seen.get(signature(hop))
+            if original is not None:
+                rename[hop.dst_var] = original.dst_var
+                rename[hop.rel_var] = original.rel_var
+                continue
+            seen[signature(hop)] = hop
+            kept.append(hop)
+        if not rename:
+            return spec, ()
+
+        def remap(ref: str | None) -> str | None:
+            if ref is None:
+                return None
+            var, dot, rest = ref.partition(".")
+            return f"{rename.get(var, var)}{dot}{rest}"
+
+        update: dict[str, Any] = {
+            "hops": tuple(kept),
+            "return_fields": tuple(remap(f) or f for f in spec.return_fields),
+            "group_by": tuple(remap(g) or g for g in spec.group_by),
+            "sort_by": remap(spec.sort_by),
+            "agg_var": remap(spec.agg_var),
+            "target_var": remap(spec.target_var) or spec.target_var,
+            "absence_constraints": tuple(
+                a.model_copy(update={"src_var": rename.get(a.src_var, a.src_var)})
+                for a in spec.absence_constraints
+            ),
+        }
+        merged = sorted(k for k in rename if any(h.dst_var == rename[k] for h in kept))
+        note = (
+            f"[FILTER_REPAIR] hop(s) {merged} duplicate an earlier hop exactly; merged them "
+            f"into {sorted({rename[k] for k in merged})}."
+        )
+        return spec.model_copy(update=update), (note,)
+
     def _zero_row_diagnosis(self, spec: AggregatePlanSpec) -> tuple[str, ...]:
         """For a 0-row table, name each equality filter that matches no node of its label and
         the labels that do carry that value, so the agent can fix the single call."""
@@ -1934,22 +2098,6 @@ class OperatorExecutor:
             if hop.dst_label:
                 targets.extend((hop.dst_label, f) for f in hop.dst_filters if f.op == "=")
         notes: list[str] = []
-        per_var: list[tuple[str, tuple[PropertyFilter, ...]]] = [
-            (spec.root_var, spec.root_filters),
-            *((hop.dst_var, hop.dst_filters) for hop in spec.hops),
-        ]
-        for var, filters in per_var:
-            values: dict[str, set[str]] = {}
-            for f in filters:
-                if f.op == "=":
-                    values.setdefault(f.prop, set()).add(repr(f.value))
-            for prop, vals in values.items():
-                if len(vals) > 1:
-                    notes.append(
-                        f"[ZERO_ROW_DIAGNOSIS] {var}.{prop} must equal {len(vals)} different "
-                        f"values at once ({', '.join(sorted(vals))}): use op 'IN' with a list "
-                        "for 'either/or', or one hop per entity for 'both'."
-                    )
         for label, flt in targets[: self._MAX_FILTER_PROBES]:
             if self._value_exists(label, flt) is not False:
                 continue
@@ -1972,7 +2120,15 @@ class OperatorExecutor:
     ) -> OperatorExecutionResult:
         parent_handles: tuple[str, ...] = ()
         source_eids: tuple[str, ...] = ()
-        if args.source_handle is not None:
+        handle_notes: tuple[str, ...] = ()
+        if args.source_handle is not None and args.source_handle not in workspace.pools:
+            # Models re-run a full AST with their own table handle (or an invented one) as
+            # source; the AST alone defines the rows, so the handle is dropped, not fatal.
+            handle_notes = (
+                f"source_handle {args.source_handle!r} is not an existing pool and was "
+                "ignored; the AST's root filters define the rows.",
+            )
+        elif args.source_handle is not None:
             pool = workspace.get_pool(args.source_handle)
             parent_handles = (args.source_handle,)
             source_eids = pool.element_ids()
@@ -2007,11 +2163,16 @@ class OperatorExecutor:
                 limit=args.limit,
                 distinct_entity=args.distinct_entity,
                 is_union_plan=args.is_union_plan,
+                match_any=args.match_any,
                 chained_aggregations=args.chained_aggregations,
                 bound_clause_ids=args.clause_ids,
             )
 
+        spec, ref_notes = self._repair_entity_refs(spec)
         spec, filter_notes = self._resolve_duplicated_equalities(spec)
+        spec, in_notes = self._merge_conflicting_equalities(spec)
+        spec, dup_notes = self._merge_duplicate_hops(spec)
+        filter_notes = (*handle_notes, *ref_notes, *filter_notes, *in_notes, *dup_notes)
         compiled = self.compiler.compile_aggregate_project(spec)
         qres = self.client.execute_compiled(compiled)
         rows = tuple(dict(r) for r in qres.rows)
@@ -2107,6 +2268,7 @@ class OperatorExecutor:
                 "compilation_mode": compiled.compilation_mode,
                 "psjs_fallback_mode": compiled.psjs_fallback_mode,
             },
+            plan_spec=spec,
         )
 
     # ------------------------------------------------------------------

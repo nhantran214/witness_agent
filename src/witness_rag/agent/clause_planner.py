@@ -21,6 +21,7 @@ from witness_rag.contracts.clauses import (
     OutputMode,
     QueryRequest,
 )
+from witness_rag.contracts.cues import has_aggregation_cue
 
 MAX_PLANNED_CLAUSES = 6
 
@@ -74,7 +75,6 @@ _RESTRICTION_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-
 class ClausePlanningError(ValueError):
     """Raised when the planner output cannot be turned into a valid ClausePlan."""
 
@@ -83,6 +83,8 @@ def is_output_only_clause(clause_type: ClauseType, description: str) -> bool:
     """True when a clause only names what to return (or a meta step), not a restriction."""
     if clause_type not in _OUTPUT_CANDIDATE_TYPES:
         return False
+    if clause_type == ClauseType.AGGREGATION_ORDER and not has_aggregation_cue(description):
+        return True
     if _OUTPUT_SIGNAL_RE.search(description) is None:
         return False
     return _RESTRICTION_SIGNAL_RE.search(description) is None

@@ -359,6 +359,7 @@ def _extract_aggregate_spec(
             limit=parsed.limit,
             distinct_entity=parsed.distinct_entity,
             is_union_plan=parsed.is_union_plan,
+            match_any=parsed.match_any,
             chained_aggregations=parsed.chained_aggregations,
             bound_clause_ids=parsed.clause_ids,
         )
@@ -1029,7 +1030,11 @@ class WitnessAgentOrchestrator:
                             exec_result.compiled_query
                         )
                 if op_enum == OperatorName.AGGREGATE_PROJECT:
-                    agg_spec = _extract_aggregate_spec(parsed_call.arguments, workspace)
+                    # The executor's spec carries its deterministic repairs (entity refs,
+                    # filters); re-parsing the raw arguments would lose them.
+                    agg_spec = exec_result.plan_spec or _extract_aggregate_spec(
+                        parsed_call.arguments, workspace
+                    )
                     if agg_spec is not None:
                         last_plan_spec = agg_spec
                         if exec_result.output_handle is not None:

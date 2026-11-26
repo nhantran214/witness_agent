@@ -122,13 +122,21 @@ COMPILE_FIRST_GUIDANCE: tuple[str, ...] = (
     "conditions, with names copied exactly from the question (prop 'name', op '=').",
     "- hops: one per relationship on the path (src_var -[rel_type]-> dst_var, dst_label); a "
     "named entity becomes dst_filters [{prop: 'name', op: '=', value: ...}] on its hop.",
+    "- Never fill root_entity_ref/dst_entity_ref yourself: name entities with filters.",
+    "- 'X that share a Y with Z' / 'the same Y as Z': root = X (the answer), hop X->Y, then "
+    "hop Y->Z with Z's name filter; Z itself is never returned.",
+    "- 'either A or B': same relationship -> ONE hop whose filter is op 'IN', value [A, B]; "
+    "different relationships -> match_any=true with one hop from the root per alternative. "
+    "'both A and B' -> one hop per entity.",
     "- return_fields: 'var.prop' for exactly the columns the question asks for, no extra "
-    "columns. A stored number (death toll, injury count, number_of_deaths) is a property: "
-    "return it as 'var.prop', never aggregate it.",
+    "columns (a sort key is not a column unless asked). A field stored on the answer node "
+    "(locations, date, gender, death toll, injury count) is a property: return it as "
+    "'var.prop', never reach it by a hop and never aggregate it.",
     "- agg_fn only for how many / total / average / lowest / highest ACROSS rows, with "
     "agg_var = a bound variable (agg_prop if needed). Use group_by 'var.prop' only when the "
     "question asks per item ('for each', 'how many ... each'); otherwise return one overall "
-    "value. No limit unless the question asks for top-N.",
+    "value. 'Which X has the lowest/highest P': no agg_fn, sort_by 'x.P' + sort_dir + "
+    "limit 1. No limit unless the question asks for top-N or a single extreme item.",
     "- clause_ids: every clause the query encodes.",
     "Then SUBMIT_WITNESS with target_handle = the returned table handle (s_N). If it errors or "
     "returns 0 rows, check names with ANCHOR_SEARCH/SAMPLE_VALUES and fix that one call.",

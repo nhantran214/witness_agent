@@ -16,6 +16,7 @@ from witness_rag.compiler.sandbox import escape_lucene_query
 from witness_rag.contracts.clauses import DomainId, EntityRef
 from witness_rag.neo4j.schema_registry import (
     DirectionDecision,
+    SchemaRepairError,
     SchemaSymbolRegistry,
     escape_cypher_identifier,
 )
@@ -140,6 +141,9 @@ class AggregatePlanSpec(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=5000)
     distinct_entity: bool = True
     is_union_plan: bool = False
+    # Hops from the root are alternatives ('either A or B' over different relations): the root
+    # qualifies when ANY hop pattern exists. Only root properties can be projected.
+    match_any: bool = False
     chained_aggregations: bool = False
     bound_clause_ids: tuple[str, ...] = Field(default=())
 
@@ -182,6 +186,9 @@ class CompiledQuery:
     has_negation: bool = False
     has_aggregation: bool = False
     has_attribute_filter: bool = False
+    # (label, property, value) of every node equality / IN filter; an entity named by such a
+    # filter is bound exactly like an EntityRef.
+    equality_bindings: tuple[tuple[str, str, Any], ...] = ()
 
 
 class _ParamBuilder:
@@ -843,6 +850,7 @@ class AstCypherCompiler:
 
         psjs_fallback = bool(
             spec.is_union_plan
+            or spec.match_any
             or spec.having_filters
             or spec.chained_aggregations
             or (spec.root_element_ids and spec.root_entity_ref is None)
@@ -854,39 +862,85 @@ class AstCypherCompiler:
         active_rels: list[str] = []
         label_pairs: list[tuple[str, str]] = []
         warnings: list[str] = []
+        equality_bindings: list[tuple[str, str, Any]] = []
 
         # Track anchored variables to detect unanchored symmetric pair counting.
         anchored_vars: set[str] = set()
         var_labels: dict[str, str] = {spec.root_var: norm_root_lbl}
+        hop_dst_labels: list[str | None] = []
+        for hop in spec.hops:
+            dst_lbl = (
+                self.registry.resolve_label(hop.dst_entity_ref.label)
+                if hop.dst_entity_ref is not None
+                else (self.registry.resolve_label(hop.dst_label) if hop.dst_label else None)
+            )
+            hop_dst_labels.append(dst_lbl)
+            if dst_lbl and not spec.match_any:
+                var_labels.setdefault(hop.dst_var, dst_lbl)
 
-        match_clauses: list[str] = [f"MATCH ({spec.root_var}:{esc_root_lbl})"]
-        # One predicate list per MATCH clause: Cypher binds a WHERE to the immediately
-        # preceding (OPTIONAL) MATCH, so a mandatory predicate trailing an OPTIONAL MATCH
-        # would only null out the optional part instead of filtering rows.
-        clause_wheres: list[list[str]] = [[]]
-        clause_optional: list[bool] = [False]
+        # Variables bound by the MATCH prefix; any other bare name a model writes in a
+        # projection is a property of the target variable (never an undefined variable).
+        bound_vars = {spec.root_var, *var_labels}
+        if spec.match_any:
+            self._check_match_any(spec)
+        else:
+            for hop in spec.hops:
+                bound_vars.update((hop.src_var, hop.rel_var, hop.dst_var))
+        target_var = spec.target_var
+        if target_var not in bound_vars:
+            # The default `n0` is unbound whenever the model renames root_var; the last
+            # traversed node is the entity the projection is about.
+            target_var = (
+                spec.hops[-1].dst_var if spec.hops and not spec.match_any else spec.root_var
+            )
+            warnings.append(
+                f"target_var {spec.target_var!r} is not a bound variable; using {target_var!r}"
+            )
+        agg_target = self._resolve_agg_target(spec, var_labels, bound_vars, target_var, warnings)
+
+        def note_equalities(label: str | None, filters: Sequence[PropertyFilter]) -> None:
+            for flt in filters:
+                if label and flt.op in ("=", "IN"):
+                    prop = self.registry.resolve_property(flt.prop, label=label)
+                    equality_bindings.append((label, prop, flt.value))
+
+        # One clause per MATCH keyword: [keyword, patterns, predicates, optional]. Cypher binds
+        # a WHERE to the immediately preceding (OPTIONAL) MATCH, so a mandatory predicate
+        # trailing an OPTIONAL MATCH would only null out the optional part.
+        root_kw = "MATCH"
+        clauses: list[tuple[str, list[str], list[str], bool]] = [
+            (root_kw, [f"({spec.root_var}:{esc_root_lbl})"], [], False)
+        ]
         binding_clause: dict[str, int] = {spec.root_var: 0}
-        where_clauses = clause_wheres[0]
+        root_preds = clauses[0][2]
 
         if spec.root_entity_ref is not None:
             active_refs.append(spec.root_entity_ref)
             anchored_vars.add(spec.root_var)
-            where_clauses.append(
+            root_preds.append(
                 f"{spec.root_var}.{did_col} = {pb.add(spec.root_entity_ref.domain_id)}"
             )
         elif spec.root_element_ids:
             anchored_vars.add(spec.root_var)
             seed_var = f"{spec.root_var}_seed_eid"
-            match_clauses[0] = (
-                f"UNWIND {pb.add(unique_ids(spec.root_element_ids))} AS {seed_var} "
-                + match_clauses[0]
+            clauses[0] = (
+                f"UNWIND {pb.add(unique_ids(spec.root_element_ids))} AS {seed_var} MATCH",
+                clauses[0][1],
+                root_preds,
+                False,
             )
-            where_clauses.append(f"elementId({spec.root_var}) = {seed_var}")
+            root_preds.append(f"elementId({spec.root_var}) = {seed_var}")
 
         for flt in spec.root_filters:
-            where_clauses.append(self._compile_filter(spec.root_var, flt, pb, label=norm_root_lbl))
+            root_preds.append(self._compile_filter(spec.root_var, flt, pb, label=norm_root_lbl))
+        note_equalities(norm_root_lbl, spec.root_filters)
 
-        for hop in spec.hops:
+        # All mandatory hops share ONE MATCH clause, so (as in gold Cypher patterns) two hops
+        # never reuse the same relationship: 'X that share a Y with Z' excludes Z itself. A hop
+        # whose node is aggregated keeps its own clause so the aggregate sees every neighbour.
+        group_idx: int | None = None
+        any_alternatives: list[str] = []
+        for hop, dst_lbl in zip(spec.hops, hop_dst_labels, strict=True):
             nr = self.registry.resolve_rel(hop.rel_type)
             active_rels.append(nr)
             src_lbl = (
@@ -894,13 +948,6 @@ class AstCypherCompiler:
                 if hop.src_label
                 else var_labels.get(hop.src_var)
             )
-            dst_lbl = (
-                self.registry.resolve_label(hop.dst_entity_ref.label)
-                if hop.dst_entity_ref is not None
-                else (self.registry.resolve_label(hop.dst_label) if hop.dst_label else None)
-            )
-            if dst_lbl:
-                var_labels[hop.dst_var] = dst_lbl
             if src_lbl and dst_lbl:
                 label_pairs.append((src_lbl, dst_lbl))
 
@@ -914,25 +961,25 @@ class AstCypherCompiler:
 
             r_pat = _format_rel_pattern(hop.rel_var, nr, dec.direction)
             dst_lbl_part = f":{escape_cypher_identifier(dst_lbl)}" if dst_lbl else ""
-            kw = "OPTIONAL MATCH" if hop.optional else "MATCH"
-            match_clauses.append(f"{kw} ({hop.src_var}){r_pat}({hop.dst_var}{dst_lbl_part})")
-            hop_idx = len(match_clauses) - 1
-            clause_wheres.append([])
-            clause_optional.append(hop.optional)
-            binding_clause.setdefault(hop.dst_var, hop_idx)
-            binding_clause.setdefault(hop.rel_var, hop_idx)
-            where_clauses = clause_wheres[hop_idx]
+            pattern = f"({hop.src_var}){r_pat}({hop.dst_var}{dst_lbl_part})"
 
+            hop_preds: list[str] = []
             if hop.dst_entity_ref is not None:
                 active_refs.append(hop.dst_entity_ref)
                 anchored_vars.add(hop.dst_var)
-                where_clauses.append(
+                hop_preds.append(
                     f"{hop.dst_var}.{did_col} = {pb.add(hop.dst_entity_ref.domain_id)}"
                 )
             for ef in hop.edge_filters:
-                where_clauses.append(self._compile_filter(hop.rel_var, ef, pb, rel_type=nr))
+                hop_preds.append(self._compile_filter(hop.rel_var, ef, pb, rel_type=nr))
             for df in hop.dst_filters:
-                where_clauses.append(self._compile_filter(hop.dst_var, df, pb, label=dst_lbl))
+                hop_preds.append(self._compile_filter(hop.dst_var, df, pb, label=dst_lbl))
+            note_equalities(dst_lbl, hop.dst_filters)
+
+            if spec.match_any:
+                inner = f" WHERE {' AND '.join(hop_preds)}" if hop_preds else ""
+                any_alternatives.append(f"EXISTS {{ MATCH {pattern}{inner} }}")
+                continue
 
             # Unanchored symmetric pair counting -> insert symmetry-breaking elementId(a) < b.
             if (
@@ -942,8 +989,34 @@ class AstCypherCompiler:
                 and hop.dst_var not in anchored_vars
                 and spec.agg_fn in ("COUNT", "COUNT_DISTINCT")
             ):
-                where_clauses.append(f"elementId({hop.src_var}) < elementId({hop.dst_var})")
+                hop_preds.append(f"elementId({hop.src_var}) < elementId({hop.dst_var})")
                 symmetry_breaking = True
+
+            counted = (
+                agg_target is not None and hop.dst_var == agg_target and len(spec.hops) > 1
+            )
+            joinable = (
+                not hop.optional
+                and not counted
+                and group_idx is not None
+                and binding_clause.get(hop.src_var, 0) <= group_idx
+            )
+            if joinable:
+                assert group_idx is not None
+                clauses[group_idx][1].append(pattern)
+                clauses[group_idx][2].extend(hop_preds)
+                hop_idx = group_idx
+            else:
+                kw = "OPTIONAL MATCH" if hop.optional else "MATCH"
+                clauses.append((kw, [pattern], hop_preds, hop.optional))
+                hop_idx = len(clauses) - 1
+                if group_idx is None and not hop.optional and not counted:
+                    group_idx = hop_idx
+            binding_clause.setdefault(hop.dst_var, hop_idx)
+            binding_clause.setdefault(hop.rel_var, hop_idx)
+
+        if any_alternatives:
+            root_preds.append("(" + " OR ".join(any_alternatives) + ")")
 
         # Negation (`NOT EXISTS`) placed in outer WHERE BEFORE any WITH/RETURN!
         for abs_c in spec.absence_constraints:
@@ -982,38 +1055,24 @@ class AstCypherCompiler:
                 inner_conds.append(self._compile_filter("rf", ef, pb, rel_type=nr))
             inner_where = f" WHERE {' AND '.join(inner_conds)}" if inner_conds else ""
             # Negation filters rows at the clause that binds its source variable.
-            clause_wheres[binding_clause.get(abs_c.src_var, 0)].append(
+            clauses[binding_clause.get(abs_c.src_var, 0)][2].append(
                 f"NOT EXISTS {{ MATCH ({abs_c.src_var}){r_pat}(f{tgt_lbl_part}){inner_where} }}"
             )
 
         # Assemble prefix (ALL MATCH/OPTIONAL MATCH/WHERE strictly before WITH / UNWIND / RETURN).
         parts: list[str] = []
-        if any(clause_optional):
-            for clause, preds in zip(match_clauses, clause_wheres, strict=True):
-                parts.append(clause)
+        if any(optional for *_, optional in clauses):
+            for kw, patterns, preds, _ in clauses:
+                parts.append(f"{kw} {', '.join(patterns)}")
                 if preds:
                     parts.append("WHERE " + " AND ".join(preds))
         else:
             # All-mandatory plans: a single trailing WHERE is equivalent and keeps PSJS output
             # identical to the gold-style `MATCH ... MATCH ... WHERE ...` layout.
-            parts.extend(match_clauses)
-            all_preds = [p for preds in clause_wheres for p in preds]
+            parts.extend(f"{kw} {', '.join(patterns)}" for kw, patterns, _, _ in clauses)
+            all_preds = [p for _, _, preds, _ in clauses for p in preds]
             if all_preds:
                 parts.append("WHERE " + " AND ".join(all_preds))
-
-        # Variables bound by the MATCH prefix; any other bare name a model writes in a
-        # projection is a property of the target variable (never an undefined variable).
-        bound_vars = {spec.root_var, *var_labels}
-        for hop in spec.hops:
-            bound_vars.update((hop.src_var, hop.rel_var, hop.dst_var))
-        target_var = spec.target_var
-        if target_var not in bound_vars:
-            # The default `n0` is unbound whenever the model renames root_var; the last
-            # traversed node is the entity the projection is about.
-            target_var = spec.hops[-1].dst_var if spec.hops else spec.root_var
-            warnings.append(
-                f"target_var {spec.target_var!r} is not a bound variable; using {target_var!r}"
-            )
 
         if spec.unwind_prop:
             uprop = self.registry.resolve_property(
@@ -1047,20 +1106,18 @@ class AstCypherCompiler:
         ret_items: list[str] = [projection_item(gb) for gb in spec.group_by]
 
         if spec.agg_fn is not None:
-            agg_target = spec.agg_var or target_var
-            if agg_target not in bound_vars:
-                # Models often put the output alias here; aggregate over the target instead.
-                warnings.append(
-                    f"agg_var {agg_target!r} is not a bound variable; using {target_var!r}"
-                )
-                agg_target = target_var
+            assert agg_target is not None
+            agg_expr_inner = agg_target
             if spec.agg_prop:
                 aprop = self.registry.resolve_property(
                     spec.agg_prop, label=var_labels.get(agg_target)
                 )
-                agg_expr_inner = f"{agg_target}.{escape_cypher_identifier(aprop)}"
-            else:
-                agg_expr_inner = agg_target
+                # Counting an identity property counts entities: two nodes may share a name.
+                if not (
+                    spec.agg_fn in ("COUNT", "COUNT_DISTINCT")
+                    and aprop in self._identity_props()
+                ):
+                    agg_expr_inner = f"{agg_target}.{escape_cypher_identifier(aprop)}"
 
             if spec.agg_fn == "COUNT_DISTINCT":
                 agg_call = f"count(DISTINCT {agg_expr_inner})"
@@ -1137,4 +1194,119 @@ class AstCypherCompiler:
                 or any(h.edge_filters or h.dst_filters for h in spec.hops)
                 or spec.having_filters
             ),
+            equality_bindings=tuple(equality_bindings),
         )
+
+    def _identity_props(self) -> frozenset[str]:
+        """Properties that identify an entity rather than describe it."""
+        return frozenset({"name", self.domain_id_prop})
+
+    @staticmethod
+    def _check_match_any(spec: AggregatePlanSpec) -> None:
+        """`match_any` hops are alternatives tested with EXISTS, so they bind no variables."""
+        problems = [
+            f"hop {h.dst_var!r} starts at {h.src_var!r}"
+            for h in spec.hops
+            if h.src_var != spec.root_var or h.optional
+        ]
+        hop_vars = {v for h in spec.hops for v in (h.dst_var, h.rel_var)}
+        refs = [*spec.return_fields, *spec.group_by, spec.sort_by or "", spec.agg_var or ""]
+        problems.extend(
+            f"{ref!r} reads hop variable {ref.split('.', 1)[0]!r}"
+            for ref in refs
+            if ref.split(".", 1)[0] in hop_vars
+        )
+        if len(spec.hops) < 2:
+            problems.append("match_any needs at least two alternative hops")
+        if problems:
+            raise SchemaRepairError(
+                error_code="INVALID_MATCH_ANY",
+                invalid_symbol="match_any",
+                message=(
+                    "match_any=true treats each hop as an alternative (root qualifies when ANY "
+                    f"hop exists): every hop must start at root {spec.root_var!r} and only root "
+                    f"properties can be returned ({'; '.join(problems)})."
+                ),
+            )
+
+    def _resolve_agg_target(
+        self,
+        spec: AggregatePlanSpec,
+        var_labels: dict[str, str],
+        bound_vars: set[str],
+        target_var: str,
+        warnings: list[str],
+    ) -> str | None:
+        """Variable an aggregate ranges over; rejects aggregates over a single grouped node.
+
+        `group_by=['v.name']` puts every `v` in its own group, so aggregating `v` itself is
+        degenerate (COUNT is always 1, MIN/MAX are the row's own value). An alias-like
+        `agg_var` falls back to an ungrouped, unanchored variable that has `agg_prop`.
+        """
+        if spec.agg_fn is None:
+            return None
+        identity = self._identity_props()
+        grouped: set[str] = set()
+        for gb in spec.group_by:
+            if "." in gb:
+                var, prop = gb.split(".", 1)
+                if prop in identity:
+                    grouped.add(var)
+            elif gb in bound_vars:
+                grouped.add(gb)
+            elif gb in identity:
+                grouped.add(target_var)
+
+        anchored = {spec.root_var} if (
+            spec.root_entity_ref is not None
+            or any(f.op == "=" and f.prop in identity for f in spec.root_filters)
+        ) else set()
+        for hop in spec.hops:
+            if hop.dst_entity_ref is not None or any(
+                f.op == "=" and f.prop in identity for f in hop.dst_filters
+            ):
+                anchored.add(hop.dst_var)
+
+        def has_prop(var: str) -> bool:
+            if var not in var_labels:
+                return False
+            if not spec.agg_prop:
+                return True
+            try:
+                self.registry.resolve_property(spec.agg_prop, label=var_labels[var])
+            except SchemaRepairError:
+                return False
+            return True
+
+        def degenerate(var: str) -> SchemaRepairError:
+            prop = f".{spec.agg_prop}" if spec.agg_prop else ""
+            return SchemaRepairError(
+                error_code="DEGENERATE_AGGREGATION",
+                invalid_symbol=",".join(spec.group_by),
+                message=(
+                    f"group_by {list(spec.group_by)} puts every {var!r} in its own group, so "
+                    f"{spec.agg_fn}({var}{prop}) is computed over a single node. For 'which "
+                    f"item has the lowest/highest P' drop agg_fn and use sort_by='{var}.P' "
+                    "with sort_dir and limit=1; for one overall value (lowest, highest, "
+                    "average, how many) remove group_by and return only the aggregate."
+                ),
+            )
+
+        if spec.agg_var is not None and spec.agg_var in bound_vars:
+            if spec.agg_var in grouped:
+                raise degenerate(spec.agg_var)
+            return spec.agg_var
+        if target_var not in grouped and has_prop(target_var):
+            chosen = target_var
+        else:
+            order = [h.dst_var for h in reversed(spec.hops)] + [spec.root_var]
+            fallback = next(
+                (v for v in order if v not in grouped and v not in anchored and has_prop(v)),
+                None,
+            )
+            if fallback is None:
+                raise degenerate(target_var)
+            chosen = fallback
+        if spec.agg_var is not None or chosen != target_var:
+            warnings.append(f"agg_var {spec.agg_var!r} is not a bound variable; using {chosen!r}")
+        return chosen

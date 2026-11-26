@@ -228,6 +228,8 @@ class AggregateProjectInput(_BaseOperatorInput):
     limit: int | None = Field(default=None, ge=1, le=5000)
     distinct_entity: bool = True
     is_union_plan: bool = False
+    # 'either A or B' over different relations: root qualifies when ANY hop exists.
+    match_any: bool = False
     chained_aggregations: bool = False
     clause_ids: tuple[str, ...] = Field(default=())
 

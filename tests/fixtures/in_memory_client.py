@@ -952,6 +952,50 @@ class InMemoryMicroGraphClient:
     # ------------------------------------------------------------------
     # General Regime A AGGREGATE_PROJECT evaluator
     # ------------------------------------------------------------------
+    def _expand_pattern(
+        self,
+        bindings: list[dict[str, Any]],
+        hop_body: str,
+        is_opt: bool,
+        used_key: str,
+    ) -> list[dict[str, Any]]:
+        src_var, src_lbl, rel_type, direction, _, dst_var, dst_lbl = _parse_rel_pattern(hop_body)
+        rel_var = _extract_rel_var(hop_body)
+
+        def empty(env: dict[str, Any]) -> dict[str, Any]:
+            empty_env = dict(env)
+            empty_env[dst_var] = None
+            if rel_var:
+                empty_env[rel_var] = None
+            return empty_env
+
+        next_bindings: list[dict[str, Any]] = []
+        for env in bindings:
+            snode = env.get(src_var)
+            if not isinstance(snode, _MemNode) or (src_lbl and src_lbl not in snode.labels):
+                if is_opt:
+                    next_bindings.append(empty(env))
+                continue
+            used: tuple[int, ...] = env.get(used_key, ())
+            bound_dst = env.get(dst_var)
+            stepped = [
+                (edge, dnode)
+                for edge, dnode in self._step_edges(snode.element_id, rel_type, direction, dst_lbl)
+                if id(edge) not in used
+                and (not isinstance(bound_dst, _MemNode) or bound_dst is dnode)
+            ]
+            if stepped:
+                for edge, dnode in stepped:
+                    new_env = dict(env)
+                    new_env[dst_var] = dnode
+                    new_env[used_key] = (*used, id(edge))
+                    if rel_var:
+                        new_env[rel_var] = edge
+                    next_bindings.append(new_env)
+            elif is_opt:
+                next_bindings.append(empty(env))
+        return next_bindings
+
     def _eval_aggregate_project(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         # Parse trailing LIMIT and ORDER BY cleanly.
         rest = cypher.strip()
@@ -1023,38 +1067,16 @@ class InMemoryMicroGraphClient:
             {root_var: node} for node in self.nodes_by_label.get(root_lbl, ())
         ]
 
-        # Expand hops.
-        for is_opt, hop_body in clauses[1:]:
-            src_var, src_lbl, rel_type, direction, _, dst_var, dst_lbl = _parse_rel_pattern(
-                hop_body
-            )
-            rel_var = _extract_rel_var(hop_body)
-            next_bindings: list[dict[str, Any]] = []
-            for env in bindings:
-                snode = env.get(src_var)
-                if not isinstance(snode, _MemNode) or (src_lbl and src_lbl not in snode.labels):
-                    if is_opt:
-                        empty_env = dict(env)
-                        empty_env[dst_var] = None
-                        if rel_var:
-                            empty_env[rel_var] = None
-                        next_bindings.append(empty_env)
-                    continue
-                stepped = self._step_edges(snode.element_id, rel_type, direction, dst_lbl)
-                if stepped:
-                    for edge, dnode in stepped:
-                        new_env = dict(env)
-                        new_env[dst_var] = dnode
-                        if rel_var:
-                            new_env[rel_var] = edge
-                        next_bindings.append(new_env)
-                elif is_opt:
-                    empty_env = dict(env)
-                    empty_env[dst_var] = None
-                    if rel_var:
-                        empty_env[rel_var] = None
-                    next_bindings.append(empty_env)
-            bindings = next_bindings
+        # Expand hops. Comma-separated patterns in one MATCH clause share Neo4j's
+        # relationship-uniqueness rule: no relationship binds twice within the clause.
+        for clause_idx, (is_opt, clause_body) in enumerate(clauses[1:], start=1):
+            used_key = f"__used_rels_{clause_idx}"
+            for hop_body in _split_top_level(clause_body, ","):
+                bindings = self._expand_pattern(bindings, hop_body, is_opt, used_key)
+        bindings = [
+            {k: v for k, v in env.items() if not k.startswith("__used_rels_")}
+            for env in bindings
+        ]
 
         # Filter via outer WHERE.
         filtered = [env for env in bindings if self._eval_where(where_str, env, params)]
