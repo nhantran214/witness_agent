@@ -31,7 +31,7 @@ from witness_rag.contracts.clauses import (
     OutputMode,
     QueryRequest,
 )
-from witness_rag.contracts.cues import has_aggregation_cue
+from witness_rag.contracts.cues import has_aggregation_cue, has_attribute_literal_cue
 from witness_rag.memory.workspace import Workspace
 from witness_rag.neo4j.schema_registry import SchemaSymbolRegistry
 from witness_rag.operators.executor import GraphQueryClient, WitnessSubmissionPayload
@@ -157,6 +157,37 @@ def _build_compact_spot_check_sample(
         "total_rows": len(rows),
         "sample_row": wrap_untrusted_graph_data(row_json),
     }
+
+
+def _fold(text: str) -> str:
+    return (text or "").casefold().replace("\u2019", "'").replace("\u2018", "'")
+
+
+def _named_in(question: str, name: str | None) -> bool:
+    """True when the entity's name occurs verbatim (case/apostrophe-insensitive)."""
+    return bool(name) and _fold(str(name)).strip() in _fold(question)
+
+
+def _question_literal_text(
+    question: str, clause_plan: ClausePlan, compiled: CompiledQuery | None
+) -> str:
+    """The question with every bound entity name removed ('2021 Kabul Airlift' is a name,
+    not a year to filter on)."""
+    names: set[str] = {
+        str(ref.canonical_name)
+        for c in clause_plan.clauses
+        for ref in c.pinned_entities
+        if ref.canonical_name
+    }
+    if compiled is not None:
+        for _label, _prop, value in compiled.equality_bindings:
+            values = value if isinstance(value, list | tuple) else (value,)
+            names.update(str(v) for v in values if isinstance(v, str))
+    text = _fold(question)
+    for name in sorted(names, key=len, reverse=True):
+        if len(name.strip()) >= 3:
+            text = text.replace(_fold(name).strip(), " ")
+    return text
 
 
 def _repair_hint_for_clause(clause: Clause) -> str:
@@ -373,10 +404,22 @@ class ClauseVerifier:
         self,
         clause_plan: ClausePlan,
         compiled: CompiledQuery,
+        question: str | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        """Regime A Guardrail (a): 0-LLM deterministic Clause-to-AST coverage verification."""
+        """Regime A Guardrail (a): 0-LLM deterministic Clause-to-AST coverage verification.
+
+        With the question known, an anchor pin is required only for an entity the question
+        names (exploration also pins intermediate and answer nodes), and an ATTRIBUTE_PREDICATE
+        is required only when the question carries a literal to filter on; then it needs a
+        filter on a descriptive property, since an anchor's name filter is not one.
+        """
         missing: list[str] = []
         hints: list[str] = []
+        literal_cue = (
+            None
+            if question is None
+            else has_attribute_literal_cue(_question_literal_text(question, clause_plan, compiled))
+        )
 
         active_ref_keys: set[tuple[str, str]] = {
             (self._norm_label_safe(ref.label), str(ref.domain_id))
@@ -405,6 +448,8 @@ class ClauseVerifier:
 
             # 1. Every pinned EntityRef in ClausePlan must be actively bound in CompiledQuery.
             for ref in clause.pinned_entities:
+                if question is not None and not _named_in(question, ref.canonical_name):
+                    continue
                 if not ref_is_bound(ref):
                     if clause.clause_id not in missing:
                         missing.append(clause.clause_id)
@@ -422,8 +467,14 @@ class ClauseVerifier:
                     "(has_negation=False); add absence_constraints (NOT EXISTS)."
                 )
 
-            # 3. ATTRIBUTE_PREDICATE must compile to has_attribute_filter=True.
-            if clause.type == ClauseType.ATTRIBUTE_PREDICATE and not compiled.has_attribute_filter:
+            # 3. ATTRIBUTE_PREDICATE must compile to a filter (a value filter, when the
+            # question has a literal; nothing, when it has none: the clause names an output).
+            attr_ok = (
+                compiled.has_attribute_filter
+                if literal_cue is None
+                else (not literal_cue or compiled.has_value_filter or compiled.has_negation)
+            )
+            if clause.type == ClauseType.ATTRIBUTE_PREDICATE and not attr_ok:
                 if clause.clause_id not in missing:
                     missing.append(clause.clause_id)
                 hints.append(
@@ -633,6 +684,15 @@ class ClauseVerifier:
                         "(or k=1), then rebuild the chain from that pool."
                     )
                     continue
+            if (
+                request.output_mode == OutputMode.EXACT_TABLE
+                and clause.type == ClauseType.ATTRIBUTE_PREDICATE
+                and not has_attribute_literal_cue(
+                    _question_literal_text(request.query, clause_plan, compiled_query)
+                )
+            ):
+                # Nothing in the question to filter on: the clause names an output column.
+                continue
             off_lineage = self._bound_only_off_lineage(clause, workspace, lineage)
             if not self._clause_has_evidence(
                 clause, workspace, compiled_query, off_lineage=bool(off_lineage)
@@ -684,7 +744,7 @@ class ClauseVerifier:
         if regime == "REGIME_A" and compiled_query is not None:
             # Guardrail (a): Deterministic Clause-to-AST coverage check (0 LLM).
             dropped_ids, ast_hints = self._check_clause_to_ast_coverage(
-                clause_plan, compiled_query
+                clause_plan, compiled_query, request.query
             )
             if dropped_ids:
                 return self._reject(

@@ -15,6 +15,7 @@ schema before compiling, each leaving a note so the trace and the model see what
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from witness_rag.compiler.ast_compiler import (
@@ -346,4 +347,92 @@ def rewrite_degenerate_aggregation(
     }), (
         f"[AST_REPAIR] {spec.agg_fn}({col}) grouped by {var} itself is just {col}; returned it "
         "without aggregation. For one overall value, remove group_by instead.",
+    )
+
+
+def count_of_named_entity_property(
+    spec: AggregatePlanSpec, registry: SchemaSymbolRegistry
+) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+    """COUNT(n.p) over one named node (no hops, no groups) is always 0 or 1: 'how many people
+    died in X' asks for the value of p itself."""
+    if (
+        spec.agg_fn not in ("COUNT", "COUNT_DISTINCT")
+        or spec.hops
+        or spec.group_by
+        or not spec.agg_prop
+        or spec.agg_prop in _IDENTITY_PROPS
+    ):
+        return spec, ()
+    named = spec.root_entity_ref is not None or any(
+        f.op == "=" and f.prop in _IDENTITY_PROPS for f in spec.root_filters
+    )
+    label = _try_label(registry, spec.root_label)
+    if not named or label is None or registry.label_has_property(label, spec.agg_prop) is not True:
+        return spec, ()
+    col = f"{spec.root_var}.{spec.agg_prop}"
+    returns = tuple(
+        dict.fromkeys(
+            [r for r in spec.return_fields if r.startswith(f"{spec.root_var}.")] + [col]
+        )
+    )
+    return spec.model_copy(update={
+        "agg_fn": None, "agg_var": None, "agg_prop": None, "return_fields": returns,
+        "sort_by": None, "having_filters": (), "target_var": spec.root_var,
+    }), (
+        f"[AST_REPAIR] {spec.agg_fn}({col}) over the one named {spec.root_label} is always 1; "
+        f"returned {col} itself.",
+    )
+
+
+_OR_RE = re.compile(r"\bor\b", re.IGNORECASE)
+_AND_RE = re.compile(r"\band\b", re.IGNORECASE)
+
+
+def _fold(text: str) -> str:
+    return text.casefold().replace("’", "'").replace("‘", "'")
+
+
+def either_or_to_match_any(
+    spec: AggregatePlanSpec, question: str
+) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+    """Filtered root hops whose values the question joins with 'or' are alternatives.
+
+    'attacks that either took place in France or were carried out by X' is often written as
+    two filtered hops, which Cypher reads as AND. When every hop starts at the root, carries
+    a value the question names, the question puts 'or' (and no 'and') between those values,
+    and only root fields are returned, the hops become `match_any` alternatives.
+    """
+    if spec.match_any or not question or len(spec.hops) < 2:
+        return spec, ()
+    if any(h.src_var != spec.root_var or h.optional for h in spec.hops):
+        return spec, ()
+    hop_vars = {v for h in spec.hops for v in (h.dst_var, h.rel_var)}
+    refs = [*spec.return_fields, *spec.group_by, spec.sort_by or "", spec.agg_var or ""]
+    if any(r.split(".", 1)[0] in hop_vars for r in refs if r):
+        return spec, ()
+    text = _fold(question)
+    spans: list[tuple[int, int]] = []
+    for hop in spec.hops:
+        values: list[str] = []
+        for f in hop.dst_filters:
+            if f.op in ("=", "IN"):
+                vals = f.value if isinstance(f.value, list | tuple) else [f.value]
+                values.extend(str(v) for v in vals if isinstance(v, str))
+        if hop.dst_entity_ref is not None and hop.dst_entity_ref.canonical_name:
+            values.append(hop.dst_entity_ref.canonical_name)
+        found = [
+            (text.find(_fold(v)), text.find(_fold(v)) + len(v))
+            for v in values
+            if v.strip() and _fold(v) in text
+        ]
+        if not found:
+            return spec, ()
+        spans.append(min(found))
+    spans.sort()
+    gaps = [text[a_end:b_start] for (_, a_end), (b_start, _) in zip(spans, spans[1:], strict=False)]
+    if not gaps or _OR_RE.search(gaps[-1]) is None or any(_AND_RE.search(g) for g in gaps):
+        return spec, ()
+    return spec.model_copy(update={"match_any": True}), (
+        "[AST_REPAIR] the question joins the hop values with 'or': hops "
+        f"{[h.dst_var for h in spec.hops]} are alternatives (match_any), not all required.",
     )

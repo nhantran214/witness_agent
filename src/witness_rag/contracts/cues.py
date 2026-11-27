@@ -19,3 +19,24 @@ _AGGREGATION_SIGNAL_RE = re.compile(
 def has_aggregation_cue(text: str) -> bool:
     """True when the text asks for counting, an aggregate, a comparison or an ordering."""
     return _AGGREGATION_SIGNAL_RE.search(text or "") is not None
+
+
+# Literals an attribute filter can be built from: numbers, dates, comparisons and negation.
+# A question without any of them has no attribute filter to apply (except a bare category
+# word), so an ATTRIBUTE_PREDICATE clause planned for it names an output column.
+_ATTRIBUTE_LITERAL_RE = re.compile(
+    r"\d|['\"]"
+    r"|\b(?:january|february|march|april|may|june|july|august|september|october|november|"
+    r"december)\b"
+    r"|\b(?:more|less|fewer|greater|higher|lower|larger|smaller|older|younger|earlier|later)"
+    r"\s+than\b"
+    r"|\b(?:at least|at most|over|under|above|below|before|after|since|until|between|"
+    r"exceed\w*|within|prior to)\b"
+    r"|\b(?:not|no|never|without|except|excluding|other than|besides|neither|nor)\b|n't\b",
+    re.IGNORECASE,
+)
+
+
+def has_attribute_literal_cue(text: str) -> bool:
+    """True when the text carries a number, date, comparison or negation to filter on."""
+    return _ATTRIBUTE_LITERAL_RE.search(text or "") is not None

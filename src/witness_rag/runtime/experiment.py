@@ -90,6 +90,8 @@ class PhaseAConfig(BaseModel):
     regime_a_compile_first: bool = True
     # Compile-first prompt lists question spans that are exact node names, with their labels.
     mention_grounding: bool = True
+    # EXACT_TABLE answers keep only the columns the question asks for (one short LLM call).
+    answer_shaping: bool = True
     cache_mode: CacheMode = "read_write"
     cache_db_path: str = "artifacts/cache/phase_a.sqlite"
     run_dir: str = "artifacts/runs/phase_a"
@@ -267,6 +269,7 @@ def run_phase_a(
         clause_planning=cfg.clause_planning,
         regime_a_compile_first=cfg.regime_a_compile_first,
         mention_grounding=cfg.mention_grounding,
+        answer_shaping=cfg.answer_shaping,
     )
     max_prompt_tokens, token_counter = prompt_budget_for(profile)
     budget = budget.model_copy(update={"max_prompt_tokens": max_prompt_tokens})
@@ -325,6 +328,7 @@ def run_phase_a(
         "clause_planning": cfg.clause_planning,
         "regime_a_compile_first": cfg.regime_a_compile_first,
         "mention_grounding": cfg.mention_grounding,
+        "answer_shaping": cfg.answer_shaping,
         "limit_per_split": limit_per_split,
         "metrics": summarize_outcomes(all_outcomes),
         "paired_comparisons": paired_comparisons(all_outcomes),

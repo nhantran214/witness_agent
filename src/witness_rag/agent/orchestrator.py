@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from witness_rag.agent.answer_shaper import AnswerShaper
 from witness_rag.agent.clause_planner import (
     RESPONSE_FORMAT as CLAUSE_PLAN_RESPONSE_FORMAT,
 )
@@ -25,7 +26,7 @@ from witness_rag.agent.fallback import (
     build_phase1_regime_b_payload,
 )
 from witness_rag.cache.sqlite_cache import CacheMode
-from witness_rag.compiler.ast_compiler import AggregatePlanSpec, CompiledQuery
+from witness_rag.compiler.ast_compiler import AggregatePlanSpec, CompiledQuery, PropertyFilter
 from witness_rag.contracts.clauses import (
     Clause,
     ClauseMode,
@@ -34,6 +35,7 @@ from witness_rag.contracts.clauses import (
     ClauseType,
     EntityRef,
     OperatorName,
+    OutputMode,
     PlanRevision,
     QueryRequest,
     WitnessRerankMode,
@@ -137,6 +139,9 @@ class AgentBudgetConfig(BaseModel):
     # With compile-first, list question spans that are exact node names (and their labels) in
     # the first prompt, so filters land on the right node type (value linking, no LLM call).
     mention_grounding: bool = False
+    # EXACT_TABLE: project the final table onto the columns the question asks for (one short
+    # constrained LLM call for multi-column tables; pools expose their nodes' properties).
+    answer_shaping: bool = False
     max_witness_nodes: int = Field(default=50, ge=5)
     witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
 
@@ -311,6 +316,8 @@ def _lineage_compiled_query(
         has_negation=any(cq.has_negation for cq in parts),
         has_aggregation=any(cq.has_aggregation for cq in parts),
         has_attribute_filter=any(cq.has_attribute_filter for cq in parts),
+        has_value_filter=any(cq.has_value_filter for cq in parts),
+        equality_bindings=tuple(b for cq in parts for b in cq.equality_bindings),
     )
 
 
@@ -429,6 +436,9 @@ class WitnessAgentOrchestrator:
         self.domain_notes = domain_notes
         self.fallback_selector = fallback_selector or FallbackWitnessSelector()
         self._name_index: NameIndex | None = None
+        self.answer_shaper = AnswerShaper(
+            llm_adapter, db_snapshot_id=db_snapshot_id, cache_mode=cache_mode
+        )
 
     def _sync_clause_groundings(
         self,
@@ -515,6 +525,86 @@ class WitnessAgentOrchestrator:
         except Exception:
             return None
         return {str(r["element_id"]): dict(r.get("props") or {}) for r in res.rows}
+
+    def _pool_rows_with_properties(
+        self, rows: Sequence[Mapping[str, Any]]
+    ) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...]]:
+        """(columns, rows) of a (domain_id, name) pool table with every property of its
+        nodes; on any failure, the rows without the internal domain_id column."""
+        plain = tuple({k: v for k, v in r.items() if k != "domain_id"} for r in rows)
+        plain_cols = tuple(k for k in (plain[0] if plain else {}) if k != "domain_id")
+        dids = [r.get("domain_id") for r in rows]
+        prefixes = {str(d).split("#", 1)[0] for d in dids if isinstance(d, str) and "#" in d}
+        if len(prefixes) != 1 or len(dids) != len(rows):
+            return plain_cols, plain
+        try:
+            label = self.schema_registry.resolve_label(prefixes.pop())
+            props = tuple(
+                p
+                for p in self.schema_registry.node_properties(label)
+                if p not in {"name", self.executor.compiler.domain_id_prop}
+            )
+            if not props:
+                return plain_cols, plain
+            probe = self.executor.compiler.compile_exact_prop_search(
+                label,
+                [PropertyFilter(
+                    prop=self.executor.compiler.domain_id_prop, op="IN", value=list(dids)
+                )],
+                limit=len(dids),
+            )
+            eid_by_did = {
+                str(r["domain_id"]): str(r["element_id"])
+                for r in self.executor.client.execute_compiled(probe).rows
+            }
+            hyd = self.executor.client.hydrate_nodes_by_element_ids(
+                list(eid_by_did.values()), fields=props
+            )
+            props_by_eid = {str(r["element_id"]): dict(r.get("props") or {}) for r in hyd.rows}
+        except Exception:  # noqa: BLE001 - enrichment is optional
+            return plain_cols, plain
+        enriched = tuple(
+            {
+                **plain_row,
+                **{
+                    p: props_by_eid.get(eid_by_did.get(str(row.get("domain_id")), ""), {}).get(p)
+                    for p in props
+                },
+            }
+            for row, plain_row in zip(rows, plain, strict=True)
+        )
+        return (*plain_cols, *props), enriched
+
+    def _shape_final_answer(
+        self, request: QueryRequest, artifact: WitnessArtifact, *, seed: int,
+        trajectory_idx: int,
+    ) -> tuple[WitnessArtifact, LLMResponse | None, str | None]:
+        """Project an EXACT_TABLE answer onto the asked columns (see `answer_shaper`)."""
+        agg = artifact.clause_proofs.aggregate_results
+        if (
+            not self.budget.answer_shaping
+            or request.output_mode != OutputMode.EXACT_TABLE
+            or artifact.completion_status == CompletionStatus.EMPTY_VERIFIED
+            or agg is None
+            or not agg.rows
+        ):
+            return artifact, None, None
+        columns = tuple(agg.columns) or tuple(agg.rows[0].keys())
+        rows: tuple[dict[str, Any], ...] = tuple(dict(r) for r in agg.rows)
+        if "domain_id" in columns:
+            columns, rows = self._pool_rows_with_properties(rows)
+        shaped = self.answer_shaper.shape(
+            request.query, columns, rows, seed=seed, trajectory_idx=trajectory_idx
+        )
+        if shaped.rows == tuple(dict(r) for r in agg.rows):
+            return artifact, shaped.response, None
+        new_agg = agg.model_copy(update={"columns": shaped.columns, "rows": shaped.rows})
+        new_proofs = artifact.clause_proofs.model_copy(update={"aggregate_results": new_agg})
+        return (
+            artifact.model_copy(update={"clause_proofs": new_proofs}),
+            shaped.response,
+            shaped.note or "ANSWER_SHAPING: dropped internal domain_id column.",
+        )
 
     def _grounded_mentions(self, question: str) -> list[LinkedMention]:
         """Exact node names in the question (built once per graph; [] when disabled)."""
@@ -720,6 +810,7 @@ class WitnessAgentOrchestrator:
         self.executor.reset_trajectory()
         self.verifier.reset()
         self.executor.output_mode = request.output_mode
+        self.executor.question = request.query
 
         op_registry = OperatorRegistry(enabled_operators=request.enabled_operators)
         self.executor.operator_registry = op_registry
@@ -1275,6 +1366,22 @@ class WitnessAgentOrchestrator:
                         cache_hits += 1
                     else:
                         cache_misses += 1
+
+        final_artifact, shaping_resp, shaping_note = self._shape_final_answer(
+            request, final_artifact, seed=seed, trajectory_idx=trajectory_idx
+        )
+        if shaping_resp is not None:
+            llm_turns += 1
+            total_prompt_tokens += shaping_resp.usage.prompt_tokens
+            total_completion_tokens += shaping_resp.usage.completion_tokens
+            total_thinking_tokens += shaping_resp.usage.thinking_tokens
+            total_llm_latency_ms += shaping_resp.usage.llm_latency_ms
+            if shaping_resp.usage.cache_hit:
+                cache_hits += 1
+            else:
+                cache_misses += 1
+        if shaping_note is not None:
+            error_diagnostics.append(shaping_note)
 
         trace = RetrievalTrace(
             trace_id=eff_trace_id,

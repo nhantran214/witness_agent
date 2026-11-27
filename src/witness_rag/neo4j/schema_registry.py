@@ -198,6 +198,10 @@ class SchemaSymbolRegistry:
             suggestions=suggestions,
         )
 
+    def node_properties(self, label: str) -> tuple[str, ...]:
+        """Sorted property names of `label` nodes (empty when no catalog is loaded)."""
+        return tuple(sorted(self._node_props.get(label, frozenset())))
+
     def label_has_property(self, label: str, prop: str) -> bool | None:
         """Whether `label` nodes carry `prop`; None when no property catalog is loaded."""
         if not self._node_props:

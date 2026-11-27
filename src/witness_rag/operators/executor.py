@@ -56,6 +56,8 @@ from witness_rag.neo4j.schema_registry import (
     escape_cypher_identifier,
 )
 from witness_rag.operators.ast_repair import (
+    count_of_named_entity_property,
+    either_or_to_match_any,
     fold_attribute_hops,
     relationship_filters_to_hops,
     rewrite_degenerate_aggregation,
@@ -370,6 +372,9 @@ class OperatorExecutor:
         self.embedder = embedder
         self.review_sidecar = review_sidecar
         self.output_mode = output_mode
+        # The natural-language question of the current run (set by the orchestrator); only
+        # read by repairs that need its connectives ('either A or B').
+        self.question: str = ""
         self.hub_degree_warning_threshold = hub_degree_warning_threshold
         self.default_k = default_k
         self.observation_builder = observation_builder or ObservationBuilder()
@@ -2337,6 +2342,8 @@ class OperatorExecutor:
             notes.extend(step_notes)
         spec, agg_notes = split_qualified_agg_prop(spec)
         notes.extend(agg_notes)
+        spec, count_notes = count_of_named_entity_property(spec, self.registry)
+        notes.extend(count_notes)
         return spec, tuple(notes)
 
     @staticmethod
@@ -2694,9 +2701,10 @@ class OperatorExecutor:
         spec, move_notes = self._move_root_filters_to_hops(spec)
         spec, in_notes = self._merge_conflicting_equalities(spec)
         spec, dup_notes = self._merge_duplicate_hops(spec)
+        spec, or_notes = either_or_to_match_any(spec, self.question)
         filter_notes = (
             *handle_notes, *var_notes, *ref_notes, *filter_notes, *move_notes, *in_notes,
-            *dup_notes,
+            *dup_notes, *or_notes,
         )
         try:
             compiled = self.compiler.compile_aggregate_project(spec)

@@ -186,6 +186,9 @@ class CompiledQuery:
     has_negation: bool = False
     has_aggregation: bool = False
     has_attribute_filter: bool = False
+    # A filter on a descriptive property (not name / domain id): only these can carry a
+    # number, date or category literal from the question.
+    has_value_filter: bool = False
     # (label, property, value) of every node equality / IN filter; an entity named by such a
     # filter is bound exactly like an EntityRef.
     equality_bindings: tuple[tuple[str, str, Any], ...] = ()
@@ -992,8 +995,13 @@ class AstCypherCompiler:
                 hop_preds.append(f"elementId({hop.src_var}) < elementId({hop.dst_var})")
                 symmetry_breaking = True
 
+            # The counted leaf gets its own MATCH so the aggregate sees every neighbour; a
+            # counted node in the middle of a chain stays in the shared pattern.
             counted = (
-                agg_target is not None and hop.dst_var == agg_target and len(spec.hops) > 1
+                agg_target is not None
+                and hop.dst_var == agg_target
+                and len(spec.hops) > 1
+                and not any(h.src_var == hop.dst_var for h in spec.hops)
             )
             joinable = (
                 not hop.optional
@@ -1194,6 +1202,16 @@ class AstCypherCompiler:
                 or any(h.edge_filters or h.dst_filters for h in spec.hops)
                 or spec.having_filters
             ),
+            has_value_filter=bool(
+                spec.having_filters
+                or any(
+                    f.prop not in self._identity_props()
+                    for f in (
+                        *spec.root_filters,
+                        *(f for h in spec.hops for f in (*h.edge_filters, *h.dst_filters)),
+                    )
+                )
+            ),
             equality_bindings=tuple(equality_bindings),
         )
 
@@ -1303,7 +1321,13 @@ class AstCypherCompiler:
                 # One named node per group: the count is always 0 or 1.
                 raise degenerate(spec.agg_var)
             return spec.agg_var
-        if target_var not in grouped and has_prop(target_var):
+        if (
+            target_var not in grouped
+            and not (grouped and target_var in anchored)
+            and has_prop(target_var)
+        ):
+            # A named target in a grouped count is one node per group (0 or 1), never the
+            # counted collection.
             chosen = target_var
         else:
             order = [h.dst_var for h in reversed(spec.hops)] + [spec.root_var]
