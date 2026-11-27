@@ -303,6 +303,36 @@ def _matches_single_filter(val: Any, flt: PropertyFilter) -> bool:
     return True
 
 
+def _merge_same_prop_equalities(
+    args: AnchorSearchInput,
+) -> tuple[AnchorSearchInput, list[str]]:
+    """Two `=` filters on one property can never both hold: search them as one IN filter."""
+    by_prop: dict[str, list[PropertyFilter]] = {}
+    for f in args.prop_filters:
+        by_prop.setdefault(f.prop, []).append(f)
+    merged = [p for p, fs in by_prop.items() if len(fs) > 1 and all(f.op == "=" for f in fs)]
+    if not merged:
+        return args, []
+    out: list[PropertyFilter] = []
+    for f in args.prop_filters:
+        if f.prop not in merged:
+            out.append(f)
+        elif not any(o.prop == f.prop for o in out):
+            values = list(dict.fromkeys(g.value for g in by_prop[f.prop]))
+            out.append(PropertyFilter(prop=f.prop, op="IN", value=values))
+    return args.model_copy(update={"prop_filters": tuple(out)}), merged
+
+
+def _single_name_value(args: AnchorSearchInput) -> str | None:
+    """The searched name when the exact search is one `name =` string (fallback candidate)."""
+    if len(args.prop_filters) != 1:
+        return None
+    f = args.prop_filters[0]
+    if f.prop != "name" or f.op != "=" or not isinstance(f.value, str) or not f.value.strip():
+        return None
+    return f.value.strip()
+
+
 def _matches_prop_filters(props: Mapping[str, Any], filters: Sequence[PropertyFilter]) -> bool:
     return all(_matches_single_filter(props.get(flt.prop), flt) for flt in filters)
 
@@ -824,8 +854,15 @@ class OperatorExecutor:
             direct_scores[key] = max(direct_scores.get(key, float("-inf")), raw_score)
 
         fetch_k = max(args.k * 2, args.k + 10)
+        name_fallback: str | None = None
 
         if args.mode == "exact_prop":
+            args, merged = _merge_same_prop_equalities(args)
+            if merged:
+                extra_notes.append(
+                    "Several '=' filters on " + ", ".join(merged) + " can never hold together; "
+                    "searched them as one IN filter (either value)."
+                )
             for lbl in norm_labels:
                 compiled = self.compiler.compile_exact_prop_search(
                     lbl, args.prop_filters, limit=args.k
@@ -843,7 +880,15 @@ class OperatorExecutor:
                         raw_score=float(row.get("score", 1.0)),
                         props=row.get("props") if isinstance(row.get("props"), Mapping) else None,
                     )
-        else:
+            name_fallback = _single_name_value(args) if not candidates_meta else None
+            if name_fallback is not None:
+                # No node carries this exact name: search it by name instead of dead-ending.
+                args = AnchorSearchInput(
+                    mode="hybrid_rrf", query_text=name_fallback, labels=args.labels,
+                    field_scope="identity", k=max(args.k, 5), clause_ids=args.clause_ids,
+                )
+                fetch_k = max(args.k * 2, args.k + 10)
+        if args.mode != "exact_prop":
             run_bm25 = args.mode in ("bm25", "hybrid_rrf")
             run_dense = args.mode in ("dense", "hybrid_rrf")
 
@@ -1037,6 +1082,23 @@ class OperatorExecutor:
                 break
 
         total_matched = len(scored_keys)
+        if name_fallback is not None:
+            want = name_fallback.casefold()
+            same = [i for i, e in enumerate(entries) if e.display_name.casefold() == want]
+            if same:
+                entries = [entries[i] for i in same]
+                captured_nodes = [captured_nodes[i] for i in same]
+                total_matched = len(entries)
+                extra_notes.append(
+                    f"No node is named exactly '{name_fallback}'; a name search found it with "
+                    f"different capitalisation: {entries[0].display_name!r}."
+                )
+            else:
+                extra_notes.append(
+                    f"No node is named exactly '{name_fallback}'; a name search returned the "
+                    "closest names below. Use the one the question means (or SCHEMA/SAMPLE "
+                    "tools); repeating the exact search returns nothing."
+                )
         truncated = total_matched > len(entries)
 
         # Pin resolved/disambiguated top candidates as EntityRefs in WorkingMemory.
