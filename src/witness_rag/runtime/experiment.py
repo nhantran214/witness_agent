@@ -92,6 +92,12 @@ class PhaseAConfig(BaseModel):
     mention_grounding: bool = True
     # EXACT_TABLE answers keep only the columns the question asks for (one short LLM call).
     answer_shaping: bool = True
+    # RANKED_ENTITIES: final candidates scored against the whole question (no LLM call).
+    question_rank_scoring: bool = True
+    # RANKED_ENTITIES: an empty answer degrades to a relaxed ranking (PARTIAL_RELAXED).
+    relaxed_empty_ranking: bool = True
+    # Two-Tier WitnessRank: "llm_listwise" adds one listwise LLM rerank of the top candidates.
+    witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
     cache_mode: CacheMode = "read_write"
     cache_db_path: str = "artifacts/cache/phase_a.sqlite"
     run_dir: str = "artifacts/runs/phase_a"
@@ -270,6 +276,9 @@ def run_phase_a(
         regime_a_compile_first=cfg.regime_a_compile_first,
         mention_grounding=cfg.mention_grounding,
         answer_shaping=cfg.answer_shaping,
+        question_rank_scoring=cfg.question_rank_scoring,
+        relaxed_empty_ranking=cfg.relaxed_empty_ranking,
+        witness_rerank_mode=cfg.witness_rerank_mode,
     )
     max_prompt_tokens, token_counter = prompt_budget_for(profile)
     budget = budget.model_copy(update={"max_prompt_tokens": max_prompt_tokens})
@@ -329,6 +338,9 @@ def run_phase_a(
         "regime_a_compile_first": cfg.regime_a_compile_first,
         "mention_grounding": cfg.mention_grounding,
         "answer_shaping": cfg.answer_shaping,
+        "question_rank_scoring": cfg.question_rank_scoring,
+        "relaxed_empty_ranking": cfg.relaxed_empty_ranking,
+        "witness_rerank_mode": cfg.witness_rerank_mode,
         "limit_per_split": limit_per_split,
         "metrics": summarize_outcomes(all_outcomes),
         "paired_comparisons": paired_comparisons(all_outcomes),

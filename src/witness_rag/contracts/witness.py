@@ -25,6 +25,9 @@ class CompletionStatus(StrEnum):
     VERIFIED_COMPLETE = "VERIFIED_COMPLETE"
     EMPTY_VERIFIED = "EMPTY_VERIFIED"
     PARTIAL_BUDGET_EXHAUSTED = "PARTIAL_BUDGET_EXHAUSTED"
+    # RANKED_ENTITIES: no candidate satisfies every hard clause; candidates from the
+    # trajectory's pools are ranked by the clauses they do satisfy and question similarity.
+    PARTIAL_RELAXED = "PARTIAL_RELAXED"
     TIMEOUT_FALLBACK = "TIMEOUT_FALLBACK"
     EMPTY_FAILED = "EMPTY_FAILED"
     LLM_PARSE_FAILURE = "LLM_PARSE_FAILURE"
@@ -223,11 +226,12 @@ class WitnessArtifact(BaseModel):
     @model_validator(mode="after")
     def _validate_status_invariants(self) -> WitnessArtifact:
         if (
-            self.completion_status == CompletionStatus.PARTIAL_BUDGET_EXHAUSTED
+            self.completion_status
+            in (CompletionStatus.PARTIAL_BUDGET_EXHAUSTED, CompletionStatus.PARTIAL_RELAXED)
             and not self.clause_proofs.unverified_clauses
         ):
             raise ValueError(
-                "PARTIAL_BUDGET_EXHAUSTED artifacts must record at least one unverified_clause"
+                f"{self.completion_status} artifacts must record at least one unverified_clause"
             )
         return self
 

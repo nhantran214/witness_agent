@@ -3000,6 +3000,21 @@ class OperatorExecutor:
     # ------------------------------------------------------------------
     # 10. SCORE_SEMANTIC
     # ------------------------------------------------------------------
+    def question_similarity(
+        self, question: str, domain_ids: Sequence[DomainId]
+    ) -> dict[DomainId, float]:
+        """Multi-field similarity of each node to the whole question ({} without vectors)."""
+        if self.vector_store is None or self.embedder is None:
+            return {}
+        if not domain_ids or not question.strip():
+            return {}
+        qvec = self.embedder.encode([question], is_query=True)[0]
+        scores = self.vector_store.score_candidates(
+            qvec, list(dict.fromkeys(domain_ids)), channel=VectorChannel.BOTH,
+            identity_weight=0.6, context_weight=0.4,
+        )
+        return {d: float(v) for d, v in scores.items()}
+
     def _exec_score_semantic(
         self,
         args: ScoreSemanticInput,

@@ -507,6 +507,18 @@ class CachedListwiseRerankerBackend(ListwiseRerankerBackend):
                         s_item = str(item)
                         if s_item in valid_set and s_item not in ranked_ids:
                             ranked_ids.append(s_item)
+                # Short keys: candidate numbers [1..M] in prompt order.
+                raw_keys = parsed.get("ranking")
+                if isinstance(raw_keys, list):
+                    for item in raw_keys:
+                        try:
+                            k = int(str(item).strip().strip("[]"))
+                        except ValueError:
+                            continue
+                        if 1 <= k <= len(candidate_element_ids):
+                            eid = candidate_element_ids[k - 1]
+                            if eid not in ranked_ids:
+                                ranked_ids.append(eid)
                 raw_rats = parsed.get("rationales")
                 if isinstance(raw_rats, Mapping):
                     rationales = {str(k): str(v)[:200] for k, v in raw_rats.items()}

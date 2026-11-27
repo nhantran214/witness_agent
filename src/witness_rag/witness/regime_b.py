@@ -28,7 +28,7 @@ Phase 2 (`close_regime_b_offline`):
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, cast
 
 import igraph as ig
@@ -692,6 +692,7 @@ def close_regime_b_offline_with_audit(
     query: str = "",
     tier2_backend: ListwiseRerankerBackend | None = None,
     replayed_tier2_verdict: WitnessRankTier2Verdict | None = None,
+    tier2_describe: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
     identity_props: frozenset[str] = DEFAULT_IDENTITY_PROPS,
     soft_score_evaluator: SoftScoreEvaluator | None = None,
     completion_status: CompletionStatus | None = None,
@@ -848,6 +849,7 @@ def close_regime_b_offline_with_audit(
             backend=tier2_backend,
             replayed_verdict=replayed_tier2_verdict,
             config=rank_config,
+            describe=tier2_describe,
         )
 
     # Overall witness_subgraph: top-ranked candidate's minimal witness W*(a_1) (Proposition 3),
@@ -978,7 +980,8 @@ def close_regime_b_offline_with_audit(
 
     final_proofs = clause_proofs
     if (
-        eff_status == CompletionStatus.PARTIAL_BUDGET_EXHAUSTED
+        eff_status
+        in (CompletionStatus.PARTIAL_BUDGET_EXHAUSTED, CompletionStatus.PARTIAL_RELAXED)
         and not final_proofs.unverified_clauses
     ):
         unverified = tuple(
@@ -1015,6 +1018,7 @@ def close_regime_b_offline(
     query: str = "",
     tier2_backend: ListwiseRerankerBackend | None = None,
     replayed_tier2_verdict: WitnessRankTier2Verdict | None = None,
+    tier2_describe: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
     identity_props: frozenset[str] = DEFAULT_IDENTITY_PROPS,
     soft_score_evaluator: SoftScoreEvaluator | None = None,
     completion_status: CompletionStatus | None = None,
@@ -1034,6 +1038,7 @@ def close_regime_b_offline(
         query=query,
         tier2_backend=tier2_backend,
         replayed_tier2_verdict=replayed_tier2_verdict,
+        tier2_describe=tier2_describe,
         identity_props=identity_props,
         soft_score_evaluator=soft_score_evaluator,
         completion_status=completion_status,

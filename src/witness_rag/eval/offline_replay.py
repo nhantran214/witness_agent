@@ -487,7 +487,8 @@ def _replay_regime_b_pcst(
     )
     final_proofs = clause_proofs
     if (
-        trace.completion_status == CompletionStatus.PARTIAL_BUDGET_EXHAUSTED
+        trace.completion_status
+        in (CompletionStatus.PARTIAL_BUDGET_EXHAUSTED, CompletionStatus.PARTIAL_RELAXED)
         and not final_proofs.unverified_clauses
     ):
         unverified = tuple(

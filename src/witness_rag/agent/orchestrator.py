@@ -33,6 +33,7 @@ from witness_rag.contracts.clauses import (
     ClausePlan,
     ClauseStatus,
     ClauseType,
+    DomainId,
     EntityRef,
     OperatorName,
     OutputMode,
@@ -71,7 +72,7 @@ from witness_rag.llm.prompts import (
     build_user_query_prompt,
     compute_prompt_prefix_hash,
 )
-from witness_rag.memory.workspace import CandidatePool, Workspace
+from witness_rag.memory.workspace import CandidatePool, PoolEntry, Workspace
 from witness_rag.neo4j.schema_registry import SchemaRepairError, SchemaSymbolRegistry
 from witness_rag.operators.executor import (
     OperatorExecutionResult,
@@ -142,6 +143,12 @@ class AgentBudgetConfig(BaseModel):
     # EXACT_TABLE: project the final table onto the columns the question asks for (one short
     # constrained LLM call for multi-column tables; pools expose their nodes' properties).
     answer_shaping: bool = False
+    # RANKED_ENTITIES: score every final candidate against the whole question at closure, so a
+    # pool that never went through SCORE_SEMANTIC does not tie on Tier-1 (no LLM call).
+    question_rank_scoring: bool = False
+    # RANKED_ENTITIES: an empty answer degrades to PARTIAL_RELAXED, ranking the trajectory's
+    # non-anchor pool members by the clauses they satisfy and their question similarity.
+    relaxed_empty_ranking: bool = False
     max_witness_nodes: int = Field(default=50, ge=5)
     witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
 
@@ -149,6 +156,20 @@ class AgentBudgetConfig(BaseModel):
         if self.witness_rerank_mode == "llm_listwise":
             return WitnessRerankMode.LLM_LISTWISE
         return WitnessRerankMode.TIER1_DETERMINISTIC
+
+
+def _with_relaxed_unverified(
+    artifact: WitnessArtifact, clause_plan: ClausePlan, submission: Any
+) -> WitnessArtifact:
+    """Record the hard clauses the top relaxed candidate does not satisfy."""
+    hard_ids = tuple(c.clause_id for c in clause_plan.hard_clauses())
+    top = artifact.ranked_candidates[0] if artifact.ranked_candidates else None
+    unverified = tuple(
+        cid for cid in hard_ids
+        if top is not None and top.clause_satisfaction_mask.get(cid) is False
+    ) or tuple(submission.claimed_clause_ids) or hard_ids or ("relaxed_ranking",)
+    proofs = artifact.clause_proofs.model_copy(update={"unverified_clauses": unverified})
+    return artifact.model_copy(update={"clause_proofs": proofs})
 
 
 class OrchestratorRunResult(BaseModel):
@@ -498,6 +519,74 @@ class WitnessAgentOrchestrator:
             cache_mode=self.cache_mode,
         )
 
+    def _node_descriptions(self, element_ids: Sequence[str]) -> dict[str, str]:
+        """`context_text` of each node (the ingested description), for the Tier-2 reranker."""
+        try:
+            qres = self.executor.client.hydrate_nodes_by_element_ids(
+                list(element_ids), fields=("context_text",)
+            )
+        except Exception:
+            return {}
+        out: dict[str, str] = {}
+        for row in qres.rows:
+            props = row.get("props")
+            text = props.get("context_text") if isinstance(props, Mapping) else None
+            if isinstance(text, str) and text.strip():
+                out[str(row.get("element_id", ""))] = text
+        return out
+
+    def _relaxed_candidate_pool(
+        self, workspace: Workspace
+    ) -> tuple[Workspace, CandidatePool] | None:
+        """Union of the non-anchor pools; each entry's mask says which bound clauses it meets.
+
+        A clause is relaxed when it was bound to any non-anchor pool (empty ones included, so
+        the constraint that emptied the answer is marked unsatisfied for every candidate).
+        Pinned anchors are never candidates.
+        """
+        ledger = workspace.witness_ledger
+        pinned_eids = {r.element_id for r in ledger.pinned_entities if r.element_id}
+        pinned_dids = {str(r.domain_id) for r in ledger.pinned_entities}
+
+        def is_pinned(e: PoolEntry) -> bool:
+            return e.element_id in pinned_eids or str(e.domain_id) in pinned_dids
+
+        clauses_of: dict[str, set[str]] = {}
+        for cid, handles in ledger.clause_bindings.items():
+            for h in handles:
+                clauses_of.setdefault(h, set()).add(cid)
+        relaxed_ids: set[str] = set()
+        support: dict[str, set[str]] = {}
+        entries: dict[str, PoolEntry] = {}
+        parents: list[str] = []
+        for pool in workspace.pools.values():
+            kept = [e for e in pool.entries if not is_pinned(e)]
+            if pool.entries and not kept:
+                continue
+            cids = clauses_of.get(pool.handle, set())
+            relaxed_ids |= cids
+            if kept:
+                parents.append(pool.handle)
+            for e in kept:
+                entries.setdefault(e.element_id, e)
+                support.setdefault(e.element_id, set()).update(cids)
+        if not entries:
+            return None
+        ordered = sorted(relaxed_ids)
+        relaxed_entries = tuple(
+            e.model_copy(
+                update={"clause_satisfaction_mask": {c: c in support[eid] for c in ordered}}
+            )
+            for eid, e in entries.items()
+        )
+        new_ws, handle = workspace.allocate_pool(
+            operator=OperatorName.SET_COMBINE,
+            entries=relaxed_entries,
+            parent_handles=tuple(parents),
+            arguments={"op": "UNION", "handles": parents, "relaxed": True},
+        )
+        return new_ws, new_ws.get_pool(handle)
+
     def _resolve_answer_fields(
         self, pool: CandidatePool, requested: Sequence[str]
     ) -> tuple[str, ...]:
@@ -745,12 +834,36 @@ class WitnessAgentOrchestrator:
             if submission.target_handle and submission.target_handle in workspace.pools
             else None
         )
+        if submission.empty_verified:
+            target_pool = None
+        ranked = request.output_mode == OutputMode.RANKED_ENTITIES
+        relaxed = (
+            self._relaxed_candidate_pool(workspace)
+            if ranked
+            and self.budget.relaxed_empty_ranking
+            and (target_pool is None or target_pool.size() == 0)
+            else None
+        )
+        b_status: CompletionStatus | None = (
+            CompletionStatus.EMPTY_VERIFIED if submission.empty_verified else None
+        )
+        question_scores: dict[DomainId, float] | None = None
+        if relaxed is not None:
+            workspace, target_pool = relaxed
+            b_status = CompletionStatus.PARTIAL_RELAXED
+        if target_pool is not None and ranked and (
+            relaxed is not None or self.budget.question_rank_scoring
+        ):
+            question_scores = self.executor.question_similarity(
+                request.query, target_pool.domain_ids()
+            ) or None
         phase1_b = build_phase1_regime_b_payload(
-            pool=None if submission.empty_verified else target_pool,
+            pool=target_pool,
             workspace=workspace,
             clause_plan=clause_plan,
             collected_nodes=self.executor.collected_nodes,
             collected_edges=self.executor.collected_edges,
+            question_scores=question_scores,
         )
         tier2_backend = self._resolve_tier2_backend(
             seed=seed, trajectory_idx=trajectory_idx
@@ -764,11 +877,12 @@ class WitnessAgentOrchestrator:
             rerank_mode=self.budget.to_contract_rerank_mode(),
             query=request.query,
             tier2_backend=tier2_backend,
-            completion_status=(
-                CompletionStatus.EMPTY_VERIFIED if submission.empty_verified else None
-            ),
+            completion_status=b_status,
+            tier2_describe=self._node_descriptions if tier2_backend is not None else None,
         )
         witness_rank_ms = (time.perf_counter() - t_rank_start) * 1000.0
+        if relaxed is not None:
+            artifact = _with_relaxed_unverified(artifact, clause_plan, submission)
 
         if tier2_backend is not None:
             if hasattr(tier2_backend, "last_verdict"):
@@ -1347,6 +1461,13 @@ class WitnessAgentOrchestrator:
                 rerank_mode=self.budget.to_contract_rerank_mode(),
                 query=request.query,
                 tier2_backend=tier2_backend,
+                tier2_describe=self._node_descriptions if tier2_backend is not None else None,
+                question_scorer=(
+                    (lambda ids: self.executor.question_similarity(request.query, ids))
+                    if self.budget.question_rank_scoring
+                    and request.output_mode == OutputMode.RANKED_ENTITIES
+                    else None
+                ),
             )
             witness_close_ms = (time.perf_counter() - t_fb_start) * 1000.0
             final_artifact = fb_res.artifact

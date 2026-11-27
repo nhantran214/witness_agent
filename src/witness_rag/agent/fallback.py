@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +13,7 @@ from witness_rag.contracts.clauses import (
     ClausePlan,
     ClauseStatus,
     ClauseType,
+    DomainId,
     OperatorName,
     OutputMode,
     WitnessRerankMode,
@@ -155,8 +156,14 @@ def build_phase1_regime_b_payload(
     clause_plan: ClausePlan,
     collected_nodes: Sequence[WitnessNode],
     collected_edges: Sequence[WitnessEdge],
+    question_scores: Mapping[DomainId, float] | None = None,
 ) -> Phase1RegimeBPayload:
-    """Construct a self-contained Phase1RegimeBPayload from Workspace + collected G_pool."""
+    """Construct a self-contained Phase1RegimeBPayload from Workspace + collected G_pool.
+
+    `question_scores` (similarity of each candidate to the whole question) become the
+    identity/context evidence of the candidates they cover; without them a pool that never
+    went through SCORE_SEMANTIC carries no similarity signal and ties on Tier-1.
+    """
     nodes_by_eid: dict[str, WitnessNode] = {n.element_id: n for n in collected_nodes}
     edges_by_eid: dict[str, WitnessEdge] = {e.edge_id: e for e in collected_edges}
 
@@ -252,6 +259,8 @@ def build_phase1_regime_b_payload(
             sem_score = float(entry.metadata.get("semantic_score", 0.0))
             id_score = float(entry.metadata.get("identity_score", entry.score))
             ctx_score = float(entry.metadata.get("context_score", sem_score))
+            if question_scores is not None and entry.domain_id in question_scores:
+                id_score = ctx_score = float(question_scores[entry.domain_id])
             struct_score = float(entry.score)
 
             clause_scores: dict[str, float] = {}
@@ -473,6 +482,8 @@ class FallbackWitnessSelector:
         rerank_mode: WitnessRerankMode = WitnessRerankMode.TIER1_DETERMINISTIC,
         query: str = "",
         tier2_backend: ListwiseRerankerBackend | None = None,
+        question_scorer: Callable[[Sequence[DomainId]], Mapping[DomainId, float]] | None = None,
+        tier2_describe: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
     ) -> FallbackCloseResult:
         """Select best available handle, run offline Phase 2 closure, and emit valid artifact."""
         best_table = self.select_best_table(workspace) if regime == "REGIME_A" else None
@@ -554,6 +565,11 @@ class FallbackWitnessSelector:
             clause_plan=clause_plan,
             collected_nodes=collected_nodes,
             collected_edges=collected_edges,
+            question_scores=(
+                question_scorer(best_pool.domain_ids())
+                if question_scorer is not None and best_pool is not None
+                else None
+            ),
         )
         base_artifact, audit_report = close_regime_b_offline_with_audit(
             trace_id=trace_id,
@@ -564,6 +580,7 @@ class FallbackWitnessSelector:
             query=query,
             tier2_backend=tier2_backend,
             completion_status=CompletionStatus.EMPTY_VERIFIED,
+            tier2_describe=tier2_describe,
         )
         final_artifact = _with_status_and_unverified(
             base_artifact,
