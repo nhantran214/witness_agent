@@ -409,6 +409,22 @@ class AstCypherCompiler:
         )
         return CompiledQuery(cypher=cypher, params=pb.params, compilation_mode="ONLINE")
 
+    def compile_label_examples(self, label: str, *, limit: int = 3) -> CompiledQuery:
+        """Names of the best-connected nodes of `label` (examples of what the label holds)."""
+        norm_label = self.registry.resolve_label(label)
+        norm_prop = self.registry.resolve_property("name", label=norm_label)
+        pb = _ParamBuilder()
+        esc_lbl = escape_cypher_identifier(norm_label)
+        esc_prop = escape_cypher_identifier(norm_prop)
+        p_limit = pb.add(max(1, int(limit)))
+        cypher = (
+            f"MATCH (n:{esc_lbl}) WHERE n.{esc_prop} IS NOT NULL "
+            f"WITH n, COUNT {{ (n)--() }} AS degree_rank "
+            f"ORDER BY degree_rank DESC, n.{esc_prop} ASC LIMIT {p_limit} "
+            f"RETURN n.{esc_prop} AS example_name"
+        )
+        return CompiledQuery(cypher=cypher, params=pb.params, compilation_mode="ONLINE")
+
     def compile_typed_expand(
         self,
         *,

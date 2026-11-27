@@ -96,6 +96,9 @@ class PhaseAConfig(BaseModel):
     question_rank_scoring: bool = True
     # RANKED_ENTITIES: an empty answer degrades to a relaxed ranking (PARTIAL_RELAXED).
     relaxed_empty_ranking: bool = True
+    # RANKED_ENTITIES: one LLM call reads the asked-for node type; a final pool of another type
+    # is replaced by the trajectory's pools of that type or a typed search (PARTIAL_RELAXED).
+    answer_type_guard: bool = False
     # Two-Tier WitnessRank: "llm_listwise" adds one listwise LLM rerank of the top candidates.
     witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
     cache_mode: CacheMode = "read_write"
@@ -278,6 +281,7 @@ def run_phase_a(
         answer_shaping=cfg.answer_shaping,
         question_rank_scoring=cfg.question_rank_scoring,
         relaxed_empty_ranking=cfg.relaxed_empty_ranking,
+        answer_type_guard=cfg.answer_type_guard,
         witness_rerank_mode=cfg.witness_rerank_mode,
     )
     max_prompt_tokens, token_counter = prompt_budget_for(profile)
@@ -340,6 +344,7 @@ def run_phase_a(
         "answer_shaping": cfg.answer_shaping,
         "question_rank_scoring": cfg.question_rank_scoring,
         "relaxed_empty_ranking": cfg.relaxed_empty_ranking,
+        "answer_type_guard": cfg.answer_type_guard,
         "witness_rerank_mode": cfg.witness_rerank_mode,
         "limit_per_split": limit_per_split,
         "metrics": summarize_outcomes(all_outcomes),

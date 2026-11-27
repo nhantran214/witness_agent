@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from witness_rag.agent.answer_shaper import AnswerShaper
+from witness_rag.agent.answer_type import AnswerTypeResolver
 from witness_rag.agent.clause_planner import (
     RESPONSE_FORMAT as CLAUSE_PLAN_RESPONSE_FORMAT,
 )
@@ -149,6 +150,10 @@ class AgentBudgetConfig(BaseModel):
     # RANKED_ENTITIES: an empty answer degrades to PARTIAL_RELAXED, ranking the trajectory's
     # non-anchor pool members by the clauses they satisfy and their question similarity.
     relaxed_empty_ranking: bool = False
+    # RANKED_ENTITIES: one constrained LLM call reads the node type the question asks for; a
+    # final pool of another type is replaced by the trajectory's pools of that type, or by a
+    # search of that type for the question (PARTIAL_RELAXED).
+    answer_type_guard: bool = False
     max_witness_nodes: int = Field(default=50, ge=5)
     witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
 
@@ -460,6 +465,12 @@ class WitnessAgentOrchestrator:
         self.answer_shaper = AnswerShaper(
             llm_adapter, db_snapshot_id=db_snapshot_id, cache_mode=cache_mode
         )
+        self.answer_type_resolver = AnswerTypeResolver(
+            llm_adapter, db_snapshot_id=db_snapshot_id, cache_mode=cache_mode
+        )
+        # Answer-type LLM response of the current run (counted with the run's tokens).
+        self._answer_type_response: LLMResponse | None = None
+        self._label_examples: dict[str, tuple[str, ...]] | None = None
 
     def _sync_clause_groundings(
         self,
@@ -536,13 +547,13 @@ class WitnessAgentOrchestrator:
         return out
 
     def _relaxed_candidate_pool(
-        self, workspace: Workspace
+        self, workspace: Workspace, *, labels: frozenset[str] | None = None
     ) -> tuple[Workspace, CandidatePool] | None:
         """Union of the non-anchor pools; each entry's mask says which bound clauses it meets.
 
         A clause is relaxed when it was bound to any non-anchor pool (empty ones included, so
         the constraint that emptied the answer is marked unsatisfied for every candidate).
-        Pinned anchors are never candidates.
+        Pinned anchors are never candidates; with `labels`, only nodes of those labels are.
         """
         ledger = workspace.witness_ledger
         pinned_eids = {r.element_id for r in ledger.pinned_entities if r.element_id}
@@ -550,6 +561,9 @@ class WitnessAgentOrchestrator:
 
         def is_pinned(e: PoolEntry) -> bool:
             return e.element_id in pinned_eids or str(e.domain_id) in pinned_dids
+
+        def is_kept(e: PoolEntry) -> bool:
+            return not is_pinned(e) and (labels is None or bool(labels.intersection(e.labels)))
 
         clauses_of: dict[str, set[str]] = {}
         for cid, handles in ledger.clause_bindings.items():
@@ -560,8 +574,12 @@ class WitnessAgentOrchestrator:
         entries: dict[str, PoolEntry] = {}
         parents: list[str] = []
         for pool in workspace.pools.values():
-            kept = [e for e in pool.entries if not is_pinned(e)]
+            kept = [e for e in pool.entries if is_kept(e)]
             if pool.entries and not kept:
+                continue
+            if labels is not None and not pool.entries and not labels.intersection(
+                pool.labels_present
+            ):
                 continue
             cids = clauses_of.get(pool.handle, set())
             relaxed_ids |= cids
@@ -586,6 +604,88 @@ class WitnessAgentOrchestrator:
             arguments={"op": "UNION", "handles": parents, "relaxed": True},
         )
         return new_ws, new_ws.get_pool(handle)
+
+    def _answer_labels(
+        self, request: QueryRequest, *, seed: int, trajectory_idx: int
+    ) -> frozenset[str] | None:
+        """Node labels the question asks to be returned (None: guard off or unreadable)."""
+        if (
+            not self.budget.answer_type_guard
+            or request.output_mode != OutputMode.RANKED_ENTITIES
+        ):
+            return None
+        resolved = self.answer_type_resolver.resolve(
+            request.query, self.schema_registry.labels, examples=self._examples_per_label(),
+            seed=seed, trajectory_idx=trajectory_idx,
+        )
+        self._answer_type_response = resolved.response
+        return frozenset(resolved.labels) if resolved.labels else None
+
+    def _examples_per_label(self) -> dict[str, tuple[str, ...]]:
+        """Names of each label's best-connected nodes (read once per graph; {} on failure)."""
+        if self._label_examples is None:
+            examples: dict[str, tuple[str, ...]] = {}
+            for lbl in self.schema_registry.labels:
+                try:
+                    qres = self.executor.client.execute_compiled(
+                        self.executor.compiler.compile_label_examples(lbl, limit=3)
+                    )
+                except Exception:
+                    continue
+                names = tuple(str(r["example_name"]) for r in qres.rows
+                              if r.get("example_name") is not None)
+                if names:
+                    examples[lbl] = names
+            self._label_examples = examples
+        return self._label_examples
+
+    def _typed_search_pool(
+        self, workspace: Workspace, question: str, labels: frozenset[str]
+    ) -> tuple[Workspace, CandidatePool] | None:
+        """Nodes of the asked-for labels found by a hybrid search of the whole question."""
+        try:
+            res = self.executor.execute(
+                "ANCHOR_SEARCH",
+                {"mode": "hybrid_rrf", "query_text": question, "labels": sorted(labels),
+                 "field_scope": "both", "k": 25},
+                workspace,
+            )
+        except Exception:
+            return None
+        handle = res.output_handle
+        if not res.ok or not handle or handle not in res.workspace.pools:
+            return None
+        pool = res.workspace.get_pool(handle)
+        return (res.workspace, pool) if pool.size() else None
+
+    def _typed_answer(
+        self,
+        workspace: Workspace,
+        pool: CandidatePool | None,
+        labels: frozenset[str],
+        question: str,
+    ) -> tuple[Workspace, CandidatePool | None, bool]:
+        """Keep the answer to the asked-for labels: (workspace, pool, relaxed?).
+
+        A pool holding some nodes of those labels keeps just them; otherwise the trajectory's
+        pools of those labels are relaxed into one, else the labels are searched by question.
+        """
+        if pool is not None and pool.size():
+            typed = tuple(e for e in pool.entries if labels.intersection(e.labels))
+            if len(typed) == pool.size():
+                return workspace, pool, False
+            if typed:
+                present = tuple(sorted({lb for e in typed for lb in e.labels}))
+                return workspace, pool.model_copy(
+                    update={"entries": typed, "labels_present": present,
+                            "total_matched": len(typed), "truncated": False}
+                ), False
+        relaxed = self._relaxed_candidate_pool(workspace, labels=labels)
+        if relaxed is None:
+            relaxed = self._typed_search_pool(workspace, question, labels)
+        if relaxed is None:
+            return workspace, pool, False
+        return relaxed[0], relaxed[1], True
 
     def _resolve_answer_fields(
         self, pool: CandidatePool, requested: Sequence[str]
@@ -848,11 +948,25 @@ class WitnessAgentOrchestrator:
             CompletionStatus.EMPTY_VERIFIED if submission.empty_verified else None
         )
         question_scores: dict[DomainId, float] | None = None
+        is_relaxed = relaxed is not None
         if relaxed is not None:
             workspace, target_pool = relaxed
             b_status = CompletionStatus.PARTIAL_RELAXED
+        has_answer = target_pool is not None and target_pool.size() > 0
+        answer_labels = (
+            self._answer_labels(request, seed=seed, trajectory_idx=trajectory_idx)
+            if has_answer or self.budget.relaxed_empty_ranking
+            else None
+        )
+        if answer_labels:
+            workspace, target_pool, switched = self._typed_answer(
+                workspace, target_pool, answer_labels, request.query
+            )
+            if switched:
+                is_relaxed = True
+                b_status = CompletionStatus.PARTIAL_RELAXED
         if target_pool is not None and ranked and (
-            relaxed is not None or self.budget.question_rank_scoring
+            is_relaxed or self.budget.question_rank_scoring
         ):
             question_scores = self.executor.question_similarity(
                 request.query, target_pool.domain_ids()
@@ -881,7 +995,7 @@ class WitnessAgentOrchestrator:
             tier2_describe=self._node_descriptions if tier2_backend is not None else None,
         )
         witness_rank_ms = (time.perf_counter() - t_rank_start) * 1000.0
-        if relaxed is not None:
+        if is_relaxed:
             artifact = _with_relaxed_unverified(artifact, clause_plan, submission)
 
         if tier2_backend is not None:
@@ -1002,6 +1116,7 @@ class WitnessAgentOrchestrator:
         parse_failures = 0
         consecutive_parse_failures = 0
         llm_turns = 0
+        self._answer_type_response = None
         spot_check_triggered = False
 
         total_prompt_tokens = 0
@@ -1446,6 +1561,17 @@ class WitnessAgentOrchestrator:
             tier2_backend = self._resolve_tier2_backend(
                 seed=seed, trajectory_idx=trajectory_idx
             )
+            fb_pool: CandidatePool | None = None
+            fb_labels = (
+                self._answer_labels(request, seed=seed, trajectory_idx=trajectory_idx)
+                if regime_name == "REGIME_B"
+                else None
+            )
+            if fb_labels:
+                workspace, fb_pool, _ = self._typed_answer(
+                    workspace, self.fallback_selector.select_best_pool(workspace),
+                    fb_labels, request.query,
+                )
             fb_res = self.fallback_selector.select_and_close(
                 trace_id=eff_trace_id,
                 db_snapshot_id=self.db_snapshot_id,
@@ -1453,6 +1579,7 @@ class WitnessAgentOrchestrator:
                 regime=regime_name,
                 clause_plan=active_plan,
                 workspace=workspace,
+                pool_override=fb_pool,
                 collected_nodes=self.executor.collected_nodes,
                 collected_edges=self.executor.collected_edges,
                 failure_status=failure_status,
@@ -1491,6 +1618,18 @@ class WitnessAgentOrchestrator:
         final_artifact, shaping_resp, shaping_note = self._shape_final_answer(
             request, final_artifact, seed=seed, trajectory_idx=trajectory_idx
         )
+        for extra_resp in (self._answer_type_response,):
+            if extra_resp is None:
+                continue
+            llm_turns += 1
+            total_prompt_tokens += extra_resp.usage.prompt_tokens
+            total_completion_tokens += extra_resp.usage.completion_tokens
+            total_thinking_tokens += extra_resp.usage.thinking_tokens
+            total_llm_latency_ms += extra_resp.usage.llm_latency_ms
+            if extra_resp.usage.cache_hit:
+                cache_hits += 1
+            else:
+                cache_misses += 1
         if shaping_resp is not None:
             llm_turns += 1
             total_prompt_tokens += shaping_resp.usage.prompt_tokens

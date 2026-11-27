@@ -484,10 +484,16 @@ class FallbackWitnessSelector:
         tier2_backend: ListwiseRerankerBackend | None = None,
         question_scorer: Callable[[Sequence[DomainId]], Mapping[DomainId, float]] | None = None,
         tier2_describe: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
+        pool_override: CandidatePool | None = None,
     ) -> FallbackCloseResult:
-        """Select best available handle, run offline Phase 2 closure, and emit valid artifact."""
+        """Select best available handle, run offline Phase 2 closure, and emit valid artifact.
+
+        `pool_override` (Regime B) replaces the selected pool, e.g. by one of the asked-for type.
+        """
         best_table = self.select_best_table(workspace) if regime == "REGIME_A" else None
-        best_pool = self.select_best_pool(workspace)
+        best_pool = (
+            pool_override if pool_override is not None else self.select_best_pool(workspace)
+        )
         selected_handle = (
             best_table.handle
             if best_table is not None

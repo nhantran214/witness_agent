@@ -355,6 +355,8 @@ class InMemoryMicroGraphClient:
             return self._eval_hydrate(cypher, params)
         if cypher.startswith("CALL { "):
             return self._eval_soft_pattern_intersect(cypher, params)
+        if cypher.endswith(" AS example_name"):
+            return self._eval_label_examples(cypher, params)
         if " AS freq ORDER BY freq DESC" in cypher:
             return self._eval_sample_values(cypher, params)
         if cypher.endswith("AS degree"):
@@ -731,6 +733,20 @@ class InMemoryMicroGraphClient:
             {"value": list(val) if isinstance(val, tuple) else val, "freq": freq}
             for val, freq in ordered
         ]
+
+    def _eval_label_examples(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        m = re.match(
+            r"^MATCH \(n:`([^`]+)`\) WHERE n\.`([^`]+)` IS NOT NULL .* LIMIT \$(p_\d+) ",
+            cypher,
+        )
+        if not m:
+            raise ValueError(f"Unsupported label_examples query: {cypher!r}")
+        lbl, prop, lim_param = m.groups()
+        nodes = [n for n in self.nodes_by_label.get(lbl, ()) if n.props.get(prop) is not None]
+        nodes.sort(key=lambda n: (-(len(self.out_edges.get(n.element_id, ()))
+                                    + len(self.in_edges.get(n.element_id, ()))),
+                                  str(n.props[prop])))
+        return [{"example_name": n.props[prop]} for n in nodes[: int(params[lim_param])]]
 
     def _matching_source_nodes(
         self,
