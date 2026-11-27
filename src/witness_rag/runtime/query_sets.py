@@ -32,6 +32,12 @@ class EvalQuery:
     gold_cypher: str | None = None
 
 
+def read_query_id_file(path: Path) -> frozenset[str]:
+    """One query id per line; blank lines and '#' comments are ignored."""
+    ids = (line.split("#", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines())
+    return frozenset(i for i in ids if i)
+
+
 def _sample(items: list[Any], num_queries: int | None, seed: int) -> list[Any]:
     if num_queries is None or num_queries >= len(items):
         return items
@@ -47,11 +53,18 @@ def load_stark_eval_queries(
     num_queries: int | None,
     seed: int,
     allow_test_eval: bool = False,
+    exclude_query_ids: frozenset[str] = frozenset(),
 ) -> list[EvalQuery]:
-    """Sample `num_queries` questions of a STaRK split (RANKED_ENTITIES contract)."""
+    """Sample `num_queries` questions of a STaRK split (RANKED_ENTITIES contract).
+
+    `exclude_query_ids` are removed before sampling, so a fresh slice never contains a
+    question the method was developed on.
+    """
     if split not in STARK_DEV_SPLITS and not allow_test_eval:
         raise HeldOutSplitError(f"STaRK split {split!r} is held out; pass allow_test_eval.")
-    records = load_stark_qa_splits(qa_root)[split]
+    records = [
+        r for r in load_stark_qa_splits(qa_root)[split] if r.query_id not in exclude_query_ids
+    ]
     return [
         EvalQuery(
             query_id=r.query_id,

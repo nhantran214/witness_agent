@@ -1,0 +1,36 @@
+experiment_name: phase_a_stark_fresh300
+model_profile: qwen3_14b_awq
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+- hybrid_rag
+- freeform_cypher
+- ark_style_agent
+seed: 42
+n_trajectories: 1
+max_steps: 10
+max_verifier_rejections: 2
+max_plan_revisions: 2
+max_parse_retries: 2
+max_nodes_touched: 5000
+max_total_tokens: 160000
+clause_planning: llm
+regime_a_compile_first: true
+cache_mode: read_write
+cache_db_path: artifacts/cache/phase_a.sqlite
+run_dir: artifacts/runs/phase_a_stark_fresh300
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: stark_prime_val
+  benchmark: stark
+  dataset: prime
+  split: val
+  graph_profile: stark_prime
+  num_queries: 300
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+  exclude_query_ids_path: configs/query_sets/stark_prime_val_tuned.txt
+question_rank_scoring: true
+relaxed_empty_ranking: true
+witness_rerank_mode: llm_listwise
+answer_type_guard: true

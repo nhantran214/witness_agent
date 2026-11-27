@@ -39,6 +39,7 @@ from witness_rag.runtime.query_sets import (
     EvalQuery,
     load_cypherbench_eval_queries,
     load_stark_eval_queries,
+    read_query_id_file,
 )
 from witness_rag.runtime.vllm_server import VllmServer
 
@@ -64,6 +65,8 @@ class PhaseASplit(BaseModel):
     num_queries: int = Field(ge=1)
     qa_path: str
     artifacts_dir: str
+    # STaRK: file of query ids (one per line) never sampled, e.g. those used while tuning.
+    exclude_query_ids_path: str | None = None
 
 
 class PhaseAConfig(BaseModel):
@@ -191,9 +194,14 @@ def _load_queries(
 ) -> list[EvalQuery]:
     n = min(split.num_queries, limit) if limit else split.num_queries
     if split.benchmark == "stark":
+        excluded = (
+            read_query_id_file(Path(split.exclude_query_ids_path))
+            if split.exclude_query_ids_path
+            else frozenset()
+        )
         return load_stark_eval_queries(
             Path(split.qa_path), split=split.split, num_queries=n, seed=seed,
-            allow_test_eval=allow_test_eval,
+            allow_test_eval=allow_test_eval, exclude_query_ids=excluded,
         )
     return load_cypherbench_eval_queries(
         Path(split.qa_path), graph=split.dataset, num_queries=n, seed=seed,

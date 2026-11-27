@@ -98,6 +98,33 @@ def test_stark_eval_queries_are_deterministic_and_split_guarded(tmp_path: Path) 
                                        allow_test_eval=True)) == 2
 
 
+def test_stark_eval_queries_can_exclude_tuned_ids(tmp_path: Path) -> None:
+    """A fresh slice never reuses a query the method was developed on."""
+    _write_stark_qa(tmp_path)
+    tuned = [q.query_id for q in load_stark_eval_queries(tmp_path, split="val",
+                                                         num_queries=4, seed=7)]
+    fresh = load_stark_eval_queries(tmp_path, split="val", num_queries=4, seed=7,
+                                    exclude_query_ids=frozenset(tuned))
+    assert len(fresh) == 4 and not {q.query_id for q in fresh} & set(tuned)
+    rest = load_stark_eval_queries(tmp_path, split="val", num_queries=None, seed=7,
+                                   exclude_query_ids=frozenset(tuned))
+    assert len(rest) == 6
+
+
+def test_split_config_reads_excluded_ids_from_a_file(tmp_path: Path) -> None:
+    from witness_rag.runtime.experiment import PhaseASplit, _load_queries
+
+    qa = tmp_path / "qa"
+    _write_stark_qa(qa)
+    ids_file = tmp_path / "tuned.txt"
+    ids_file.write_text("# used while tuning\n0\n1\n2\n3\n4\n")
+    split = PhaseASplit(name="s", benchmark="stark", dataset="prime", split="val",
+                        graph_profile="g", num_queries=5, qa_path=str(qa),
+                        artifacts_dir=str(tmp_path), exclude_query_ids_path=str(ids_file))
+    got = _load_queries(split, seed=1, limit=None, allow_test_eval=False)
+    assert sorted(q.query_id for q in got) == ["5", "6", "7", "8", "9"]
+
+
 def test_cypherbench_eval_queries_carry_gold_rows(tmp_path: Path) -> None:
     items = [
         {
