@@ -20,6 +20,8 @@ from witness_rag.operators.observation import (
 from witness_rag.vector.protocol import Embedder, VectorChannel, VectorHit, VectorStore
 
 _DEFAULT_EMBEDDING_BACKEND_TAG = "Qwen/Qwen3-Embedding-0.6B"
+# Retrieval channels fused by RRF; a single channel gives the plain BM25 / VSS baselines.
+ALL_CHANNELS = ("bm25_identity", "bm25_context", "dense_identity", "dense_context")
 
 
 def _extract_display_name(props: Mapping[str, Any], domain_id: DomainId) -> str:
@@ -48,6 +50,7 @@ class HybridRAGBaseline:
         identity_weight: float = 0.6,
         context_weight: float = 0.4,
         baseline_name: str = "hybrid_rag",
+        channels: tuple[str, ...] = ALL_CHANNELS,
     ) -> None:
         if top_k < 1:
             raise ValueError(f"top_k must be >= 1, got {top_k}")
@@ -65,6 +68,10 @@ class HybridRAGBaseline:
         self.identity_weight = identity_weight
         self.context_weight = context_weight
         self.baseline_name = baseline_name
+        unknown = set(channels) - set(ALL_CHANNELS)
+        if not channels or unknown:
+            raise ValueError(f"channels must be a non-empty subset of {ALL_CHANNELS}")
+        self.channels = tuple(channels)
 
     def run(
         self,
@@ -121,6 +128,8 @@ class HybridRAGBaseline:
         # 1. BM25 fulltext channels (ft_identity + ft_context) via shared AstCypherCompiler.
         bm25_channels: tuple[Literal["identity", "context"], ...] = ("identity", "context")
         for ch in bm25_channels:
+            if f"bm25_{ch}" not in self.channels:
+                continue
             compiled = self.compiler.compile_fulltext_search(
                 request.query,
                 channel=ch,
@@ -143,7 +152,8 @@ class HybridRAGBaseline:
                 )
 
         # 2. Dense vector channels (identity + context) via shared VectorStore & Embedder.
-        if self.vector_store is not None and self.embedder is not None:
+        dense_wanted = any(c.startswith("dense_") for c in self.channels)
+        if dense_wanted and self.vector_store is not None and self.embedder is not None:
             t0 = time.perf_counter()
             embedding_tokens = count_tokens(request.query)
             qvec = self.embedder.encode([request.query], is_query=True)[0]
@@ -152,6 +162,8 @@ class HybridRAGBaseline:
                 ("dense_identity", VectorChannel.IDENTITY),
                 ("dense_context", VectorChannel.CONTEXT),
             ):
+                if ch_name not in self.channels:
+                    continue
                 hits: list[VectorHit] = self.vector_store.search(
                     qvec,
                     channel=vch,

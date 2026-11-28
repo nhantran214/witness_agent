@@ -351,6 +351,8 @@ class InMemoryMicroGraphClient:
         cypher = _desugar_element_id_seeds(cypher)
         if cypher.startswith("CALL db.index.fulltext.queryNodes("):
             return self._eval_fulltext(cypher, params)
+        if " AS nbr_names, " in cypher:
+            return self._eval_neighbor_summary(cypher, params)
         if cypher.startswith("MATCH (n) WHERE elementId(n) IN "):
             return self._eval_hydrate(cypher, params)
         if cypher.startswith("CALL { "):
@@ -732,6 +734,27 @@ class InMemoryMicroGraphClient:
         return [
             {"value": list(val) if isinstance(val, tuple) else val, "freq": freq}
             for val, freq in ordered
+        ]
+
+    def _eval_neighbor_summary(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        m = re.search(r"elementId\(n\) IN \$(p_\d+) .*collect\(nm\)\[\.\.\$(p_\d+)\]", cypher)
+        if not m:
+            raise ValueError(f"Unsupported neighbor_summary query: {cypher!r}")
+        eids, k = params[m.group(1)], int(params[m.group(2)])
+        groups: dict[tuple[str, bool], list[str]] = {}
+        for eid in eids:
+            for e in self.out_edges.get(eid, ()):
+                nb = self.nodes_by_eid[e.dst_eid]
+                groups.setdefault((e.rel_type, True), []).append(
+                    str(nb.props.get("name", nb.props.get("title"))))
+            for e in self.in_edges.get(eid, ()):
+                nb = self.nodes_by_eid[e.src_eid]
+                groups.setdefault((e.rel_type, False), []).append(
+                    str(nb.props.get("name", nb.props.get("title"))))
+        return [
+            {"rel_type": rel, "outgoing": out, "nbr_names": sorted(names)[:k],
+             "nbr_total": len(names)}
+            for (rel, out), names in sorted(groups.items(), key=lambda kv: (kv[0][0], not kv[0][1]))
         ]
 
     def _eval_label_examples(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:

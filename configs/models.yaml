@@ -39,6 +39,57 @@ profiles:
     max_tokens: 1024
     timeout_s: 60.0
 
+  # Snapshots used by the published tables (see README "Chon LLM"). Keys come from the
+  # environment only; leave the variable empty in .env until you have the key.
+  gpt-4o-2024-08-06:
+    tier: "commercial"
+    provider: "openai"
+    model_id: "gpt-4o-2024-08-06"   # CypherBench paper Table 3 (EX 60.18)
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "OPENAI_API_KEY"
+    max_model_len: 128000
+    max_concurrent_trajectories: 4
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 60.0
+
+  gpt-4o-mini:
+    tier: "commercial"
+    provider: "openai"
+    model_id: "gpt-4o-mini-2024-07-18"   # CypherBench paper Table 3 (EX 31.43)
+    base_url: "https://api.openai.com/v1"
+    api_key_env: "OPENAI_API_KEY"
+    max_model_len: 128000
+    max_concurrent_trajectories: 4
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 60.0
+
+  # Open-weight models served by an OpenAI-compatible router (OpenRouter).
+  qwen2.5-72b:
+    tier: "commercial"
+    provider: "openai"
+    model_id: "qwen/qwen-2.5-72b-instruct"   # CypherBench paper Table 3 (EX 41.87)
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: "OPENROUTER_API_KEY"
+    max_model_len: 32768
+    max_concurrent_trajectories: 4
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+
+  gpt-oss-120b:
+    tier: "commercial"
+    provider: "openai"
+    model_id: "openai/gpt-oss-120b"   # AF-Retriever (STaRK, strongest open-weight result)
+    base_url: "https://openrouter.ai/api/v1"
+    api_key_env: "OPENROUTER_API_KEY"
+    max_model_len: 131072
+    max_concurrent_trajectories: 4
+    temperature: 0.0
+    max_tokens: 2048
+    timeout_s: 120.0
+
   # ------------------------------------------------------------------
   # Local vLLM tier (RTX 5070 Ti 16 GiB VRAM — loopback 127.0.0.1 only)
   # ------------------------------------------------------------------
@@ -53,7 +104,8 @@ profiles:
     max_model_len: 16384
     # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
     gpu_memory_utilization: 0.82
-    max_concurrent_trajectories: 1
+    # = vLLM --max-num-seqs: lets `workers: 2` keep two requests in flight.
+    max_concurrent_trajectories: 2
     quantization: "awq_marlin"
     temperature: 0.0
     max_tokens: 1024

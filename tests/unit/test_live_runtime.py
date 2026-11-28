@@ -395,3 +395,6 @@ def test_prompt_budget_for_local_profile_uses_model_tokenizer() -> None:
         api.model_copy(update={"max_model_len": None}), tokenizer_loader=_loader
     )
     assert no_budget is None and no_counter is None
+    # API models (128k context, no HF tokenizer) never load a tokenizer nor cap prompts.
+    assert prompt_budget_for(api, tokenizer_loader=_loader) == (None, None)
+    assert loaded == [prof.model_id]

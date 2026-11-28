@@ -7,6 +7,7 @@ thing: tool-call parse health, OOMs, minimality audit, and task quality (STaRK /
 from __future__ import annotations
 
 import json
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
@@ -30,6 +31,28 @@ from witness_rag.vector.protocol import Embedder, VectorStore
 from witness_rag.witness.verifier import ClauseVerifier
 
 _OOM_MARKERS = ("out of memory", "cuda oom", "kv cache", "outofmemoryerror")
+# A sweep stops after this many consecutive crashed queries (vLLM or Neo4j down), so a resumed
+# run re-does them instead of recording thousands of zero scores.
+MAX_CONSECUTIVE_ERRORS = 8
+_WRITE_LOCK = threading.Lock()
+
+
+class SweepAbortedError(RuntimeError):
+    """Raised when the backend looks down (too many consecutive crashed queries)."""
+
+
+def _check_streak(streak: int, outcome: QueryOutcome) -> int:
+    if outcome.status not in ("RUNTIME_ERROR", "OOM_ERROR"):
+        return 0
+    streak += 1
+    if streak >= MAX_CONSECUTIVE_ERRORS:
+        raise SweepAbortedError(
+            f"{streak} consecutive crashed queries ({outcome.method}, last: {outcome.error}); "
+            "fix the backend and re-run with --resume"
+        )
+    return streak
+
+
 # Tokens reserved for the chat template and the tool-calling preamble the server injects.
 PROMPT_TEMPLATE_MARGIN = 512
 
@@ -45,8 +68,11 @@ def prompt_budget_for(
     *,
     tokenizer_loader: Callable[[str], Any] = _load_hf_tokenizer,
 ) -> tuple[int | None, Callable[[str], int] | None]:
-    """(max_prompt_tokens, token_counter) for a served model with a fixed context window."""
-    if profile.max_model_len is None:
+    """(max_prompt_tokens, token_counter) for a served model with a fixed context window.
+
+    Only local vLLM models are capped: API models have long windows and no HF tokenizer.
+    """
+    if profile.max_model_len is None or profile.tier != "local_vllm":
         return None, None
     tokenizer = tokenizer_loader(profile.model_id)
 
@@ -165,6 +191,7 @@ def run_agent_on_queries(
             path.parent.mkdir(parents=True, exist_ok=True)
 
     outcomes: list[QueryOutcome] = []
+    streak = 0
     for query in queries:
         t0 = time.perf_counter()
         try:
@@ -208,10 +235,12 @@ def run_agent_on_queries(
                 predicted_top=predicted,
             )
             if traces_jsonl is not None:
-                with traces_jsonl.open("a", encoding="utf-8") as fh:
-                    fh.write(res.trace.to_jsonl() + "\n")
+                line = res.trace.to_jsonl() + "\n"
+                with _WRITE_LOCK, traces_jsonl.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
         outcomes.append(outcome)
         _append_jsonl(outcomes_jsonl, outcome)
+        streak = _check_streak(streak, outcome)
     return outcomes
 
 
@@ -219,8 +248,9 @@ def _append_jsonl(path: Path | None, outcome: QueryOutcome) -> None:
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(outcome.to_record(), sort_keys=True, default=str) + "\n")
+    line = json.dumps(outcome.to_record(), sort_keys=True, default=str) + "\n"
+    with _WRITE_LOCK, path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
 
 
 def run_baseline_on_queries(
@@ -233,6 +263,7 @@ def run_baseline_on_queries(
 ) -> list[QueryOutcome]:
     """Run a baseline (same graph components and LLM as the agent) and score it identically."""
     outcomes: list[QueryOutcome] = []
+    streak = 0
     for query in queries:
         t0 = time.perf_counter()
         try:
@@ -280,4 +311,5 @@ def run_baseline_on_queries(
             )
         outcomes.append(outcome)
         _append_jsonl(outcomes_jsonl, outcome)
+        streak = _check_streak(streak, outcome)
     return outcomes

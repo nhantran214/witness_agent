@@ -17,3 +17,5 @@ caches/*.sqlite*
 *.faiss
 *.mmap
 .~lock.*#
+
+!.env.example

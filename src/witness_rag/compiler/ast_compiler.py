@@ -425,6 +425,26 @@ class AstCypherCompiler:
         )
         return CompiledQuery(cypher=cypher, params=pb.params, compilation_mode="ONLINE")
 
+    def compile_neighbor_summary(self, element_id: str, *, per_relation: int = 10) -> CompiledQuery:
+        """One node's relations grouped by (type, direction): first neighbour names and counts.
+
+        Used to render a candidate's document with its relations, as STaRK's `get_doc_info(
+        node_id, add_rel=True)` does for the official LLM reranker baseline.
+        """
+        pb = _ParamBuilder()
+        p_eids = pb.add([element_id])
+        p_k = pb.add(max(1, int(per_relation)))
+        cypher = (
+            f"{element_id_seed('n', '', p_eids)} "
+            f"MATCH (n)-[r]-(m) "
+            f"WITH type(r) AS rel_type, startNode(r) = n AS outgoing, "
+            f"coalesce(m.name, m.title) AS nm ORDER BY nm "
+            f"WITH rel_type, outgoing, collect(nm)[..{p_k}] AS names, count(*) AS total "
+            f"RETURN rel_type, outgoing, names AS nbr_names, total AS nbr_total "
+            f"ORDER BY rel_type, outgoing DESC"
+        )
+        return CompiledQuery(cypher=cypher, params=pb.params, compilation_mode="ONLINE")
+
     def compile_typed_expand(
         self,
         *,

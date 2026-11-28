@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,8 +23,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from witness_rag.agent.orchestrator import AgentBudgetConfig
 from witness_rag.baselines.ark_style_agent import ArkStyleAgentBaseline
 from witness_rag.baselines.common import BaselineRunResult
+from witness_rag.baselines.cypherbench_zeroshot import CypherBenchZeroShotBaseline
 from witness_rag.baselines.freeform_cypher import FreeformCypherBaseline
 from witness_rag.baselines.hybrid_rag import HybridRAGBaseline
+from witness_rag.baselines.stark_llm_reranker import StarkLLMRerankerBaseline
 from witness_rag.cache.sqlite_cache import CacheMode, DeterministicSQLiteCache
 from witness_rag.contracts.clauses import QueryRequest
 from witness_rag.contracts.sanitizer import sanitize_object
@@ -43,13 +48,41 @@ from witness_rag.runtime.query_sets import (
 )
 from witness_rag.runtime.vllm_server import VllmServer
 
-MethodName = Literal["witness_agent", "hybrid_rag", "freeform_cypher", "ark_style_agent"]
+MethodName = Literal[
+    "witness_agent",
+    "hybrid_rag",
+    "bm25",
+    "vss",
+    "vss_llm_reranker",
+    "freeform_cypher",
+    "ark_style_agent",
+    "cypherbench_zeroshot",
+]
+ALL_METHODS: tuple[MethodName, ...] = (
+    "witness_agent",
+    "hybrid_rag",
+    "bm25",
+    "vss",
+    "vss_llm_reranker",
+    "freeform_cypher",
+    "ark_style_agent",
+    "cypherbench_zeroshot",
+)
 REFERENCE_METHOD: MethodName = "witness_agent"
 # Baselines that can produce the benchmark's output type (ranked ids vs exact table rows).
 APPLICABLE_METHODS: dict[str, tuple[MethodName, ...]] = {
-    "stark": ("witness_agent", "hybrid_rag", "ark_style_agent", "freeform_cypher"),
-    "cypherbench": ("witness_agent", "freeform_cypher"),
+    "stark": (
+        "witness_agent",
+        "bm25",
+        "vss",
+        "hybrid_rag",
+        "vss_llm_reranker",
+        "ark_style_agent",
+        "freeform_cypher",
+    ),
+    "cypherbench": ("witness_agent", "cypherbench_zeroshot", "freeform_cypher"),
 }
+ERROR_STATUSES = frozenset({"RUNTIME_ERROR", "OOM_ERROR"})
 BINARY_METRIC = {"stark": "hit@1", "cypherbench": "ex"}
 CONTINUOUS_METRIC = {"stark": "mrr"}
 
@@ -62,11 +95,16 @@ class PhaseASplit(BaseModel):
     dataset: str
     split: str
     graph_profile: str
-    num_queries: int = Field(ge=1)
+    # None = every question of the split (full benchmark run).
+    num_queries: int | None = Field(default=None, ge=1)
     qa_path: str
     artifacts_dir: str
     # STaRK: file of query ids (one per line) never sampled, e.g. those used while tuning.
     exclude_query_ids_path: str | None = None
+    # Restrict this split to some methods (default: every configured, applicable method).
+    methods: tuple[MethodName, ...] | None = None
+    # CypherBench: official schema JSON, needed by cypherbench_zeroshot.
+    schema_json_path: str | None = None
 
 
 class PhaseAConfig(BaseModel):
@@ -108,6 +146,10 @@ class PhaseAConfig(BaseModel):
     cache_db_path: str = "artifacts/cache/phase_a.sqlite"
     run_dir: str = "artifacts/runs/phase_a"
     vllm_bin: str = ".venv-vllm/bin/vllm"
+    # Queries run concurrently per method (each worker owns its agent/baseline objects).
+    workers: int = Field(default=1, ge=1, le=8)
+    # VSS + LLM reranker: number of VSS candidates scored by the LLM (STaRK paper: 20).
+    reranker_top_k: int = Field(default=20, ge=1)
     splits: tuple[PhaseASplit, ...]
 
 
@@ -192,7 +234,9 @@ def paired_comparisons(
 def _load_queries(
     split: PhaseASplit, *, seed: int, limit: int | None, allow_test_eval: bool
 ) -> list[EvalQuery]:
-    n = min(split.num_queries, limit) if limit else split.num_queries
+    n = split.num_queries
+    if limit:
+        n = min(n, limit) if n else limit
     if split.benchmark == "stark":
         excluded = (
             read_query_id_file(Path(split.exclude_query_ids_path))
@@ -209,22 +253,62 @@ def _load_queries(
     )
 
 
+# Retrieval-only baselines: the channels fused by RRF (no LLM, no traversal).
+RETRIEVAL_CHANNELS: dict[str, tuple[str, ...]] = {
+    "hybrid_rag": ("bm25_identity", "bm25_context", "dense_identity", "dense_context"),
+    "bm25": ("bm25_identity", "bm25_context"),
+    "vss": ("dense_identity", "dense_context"),
+}
+RETRIEVAL_TOP_K = 100
+
+
+def _retriever(method: str, comps: GraphComponents) -> HybridRAGBaseline:
+    return HybridRAGBaseline(
+        client=comps.client,
+        schema_registry=comps.registry,
+        db_snapshot_id=comps.db_snapshot_id,
+        vector_store=comps.vector_store,
+        embedder=comps.embedder,
+        compiler=comps.compiler,
+        channels=RETRIEVAL_CHANNELS[method],
+        # hybrid_rag keeps its historical depth so earlier runs stay comparable.
+        top_k=25 if method == "hybrid_rag" else RETRIEVAL_TOP_K,
+        baseline_name=method,
+    )
+
+
 def _baseline_runner(
     method: MethodName,
     comps: GraphComponents,
     adapter: LLMAdapter,
     cfg: PhaseAConfig,
+    split: PhaseASplit | None = None,
 ) -> Callable[[QueryRequest], BaselineRunResult]:
-    if method == "hybrid_rag":
-        hybrid = HybridRAGBaseline(
+    if method in RETRIEVAL_CHANNELS:
+        retriever = _retriever(method, comps)
+        return lambda req: retriever.run(req)
+    if method == "vss_llm_reranker":
+        reranker = StarkLLMRerankerBaseline(
+            vss=_retriever("vss", comps),
+            llm_adapter=adapter,
             client=comps.client,
-            schema_registry=comps.registry,
-            db_snapshot_id=comps.db_snapshot_id,
-            vector_store=comps.vector_store,
-            embedder=comps.embedder,
             compiler=comps.compiler,
+            db_snapshot_id=comps.db_snapshot_id,
+            top_k=cfg.reranker_top_k,
+            cache_mode=cfg.cache_mode,
         )
-        return lambda req: hybrid.run(req)
+        return lambda req: reranker.run(req, seed=cfg.seed)
+    if method == "cypherbench_zeroshot":
+        if split is None or not split.schema_json_path:
+            raise ValueError("cypherbench_zeroshot needs `schema_json_path` on the split")
+        zeroshot = CypherBenchZeroShotBaseline(
+            llm_adapter=adapter,
+            client=comps.client,
+            db_snapshot_id=comps.db_snapshot_id,
+            schema_json_path=Path(split.schema_json_path),
+            cache_mode=cfg.cache_mode,
+        )
+        return lambda req: zeroshot.run(req, seed=cfg.seed)
     if method == "freeform_cypher":
         freeform = FreeformCypherBaseline(
             llm_adapter=adapter,
@@ -260,6 +344,97 @@ def _git_sha() -> str:
         return "unknown"
 
 
+class _Serialized:
+    """Proxy running every method of a shared, not thread-safe object under one lock."""
+
+    def __init__(self, target: Any, lock: threading.RLock) -> None:
+        self._target = target
+        self._lock = lock
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._target, name)
+        if not callable(attr):
+            return attr
+
+        def _locked(*args: Any, **kwargs: Any) -> Any:
+            with self._lock:
+                return attr(*args, **kwargs)
+
+        return _locked
+
+
+def _thread_safe(comps: GraphComponents) -> GraphComponents:
+    """Shared vector index, embedder and sidecar behind one lock (Neo4j driver is safe)."""
+    lock = threading.RLock()
+
+    def wrap(obj: Any) -> Any:
+        return None if obj is None else _Serialized(obj, lock)
+
+    return replace(
+        comps,
+        vector_store=wrap(comps.vector_store),
+        embedder=wrap(comps.embedder),
+        review_sidecar=wrap(comps.review_sidecar),
+    )
+
+
+def _locked_counter(counter: Callable[[str], int] | None) -> Callable[[str], int] | None:
+    if counter is None:
+        return None
+    lock = threading.Lock()
+
+    def _count(text: str) -> int:
+        with lock:
+            return counter(text)
+
+    return _count
+
+
+def _chunks(items: Sequence[EvalQuery], n: int) -> list[list[EvalQuery]]:
+    return [c for c in (list(items[i::n]) for i in range(n)) if c]
+
+
+def _run_parallel(
+    queries: Sequence[EvalQuery],
+    workers: int,
+    run_chunk: Callable[[list[EvalQuery]], list[QueryOutcome]],
+) -> list[QueryOutcome]:
+    if workers <= 1 or len(queries) <= 1:
+        return run_chunk(list(queries))
+    chunks = _chunks(queries, workers)
+    with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+        results = list(pool.map(run_chunk, chunks))
+    return [o for chunk in results for o in chunk]
+
+
+def read_outcomes(path: Path) -> list[QueryOutcome]:
+    if not path.exists():
+        return []
+    fields = set(QueryOutcome.__dataclass_fields__)
+    out: list[QueryOutcome] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            out.append(QueryOutcome(**{k: v for k, v in rec.items() if k in fields}))
+    return out
+
+
+def _prepare_outcomes(path: Path, *, resume: bool) -> set[tuple[str, str, str]]:
+    """Keys (split, method, query_id) already done; crashed rows are dropped and re-run."""
+    if not resume:
+        path.unlink(missing_ok=True)
+        return set()
+    kept = [o for o in read_outcomes(path) if o.status not in ERROR_STATUSES]
+    if path.exists():
+        path.write_text(
+            "".join(
+                json.dumps(o.to_record(), sort_keys=True, default=str) + "\n" for o in kept
+            ),
+            encoding="utf-8",
+        )
+    return {(o.split, o.method, o.query_id) for o in kept}
+
+
 def run_phase_a(
     cfg: PhaseAConfig,
     *,
@@ -267,13 +442,20 @@ def run_phase_a(
     limit_per_split: int | None = None,
     allow_test_eval: bool = False,
     methods: Sequence[MethodName] | None = None,
+    resume: bool = False,
+    split_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run all configured methods on every split; write outcomes/traces/summary under run_dir."""
+    """Run all configured methods on every split; write outcomes/traces/summary under run_dir.
+
+    With `resume`, queries already in outcomes.jsonl are skipped (crashed ones are re-run),
+    so a multi-day full-benchmark sweep can be stopped and continued.
+    """
     run_dir = Path(cfg.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     outcomes_path, traces_path = run_dir / "outcomes.jsonl", run_dir / "traces.jsonl"
-    for stale in (outcomes_path, traces_path):
-        stale.unlink(missing_ok=True)
+    done = _prepare_outcomes(outcomes_path, resume=resume)
+    if not resume:
+        traces_path.unlink(missing_ok=True)
 
     profile = load_models_config(Path(cfg.models_config_path)).get_profile(cfg.model_profile)
     budget = AgentBudgetConfig(
@@ -293,9 +475,10 @@ def run_phase_a(
         witness_rerank_mode=cfg.witness_rerank_mode,
     )
     max_prompt_tokens, token_counter = prompt_budget_for(profile)
+    token_counter = _locked_counter(token_counter)
     budget = budget.model_copy(update={"max_prompt_tokens": max_prompt_tokens})
     wanted = tuple(methods) if methods else cfg.methods
-    all_outcomes: list[QueryOutcome] = []
+    splits = [s for s in cfg.splits if not split_names or s.name in split_names]
     with ExitStack() as stack:
         cache = DeterministicSQLiteCache(Path(cfg.cache_db_path))
         stack.callback(cache.close)
@@ -306,46 +489,88 @@ def run_phase_a(
         adapter = OpenAICompatibleLLMAdapter(profile, cache=cache)
         stack.callback(adapter.close)
 
-        for split in cfg.splits:
+        for split in splits:
             queries = _load_queries(
                 split, seed=cfg.seed, limit=limit_per_split, allow_test_eval=allow_test_eval
             )
-            split_methods = [m for m in APPLICABLE_METHODS[split.benchmark] if m in wanted]
+            allowed = split.methods or cfg.methods
+            split_methods = [
+                m for m in APPLICABLE_METHODS[split.benchmark] if m in wanted and m in allowed
+            ]
+            todo = {
+                m: [q for q in queries if (split.name, m, q.query_id) not in done]
+                for m in split_methods
+            }
+            if not any(todo.values()):
+                continue
             with open_live_graph(
                 split.graph_profile, Path(split.artifacts_dir), allow_test_eval=allow_test_eval
-            ) as comps:
+            ) as raw_comps:
+                comps = _thread_safe(raw_comps) if cfg.workers > 1 else raw_comps
                 for method in split_methods:
+                    if not todo[method]:
+                        continue
                     if method == "witness_agent":
-                        all_outcomes += run_agent_on_queries(
-                            comps,
-                            queries,
-                            llm_adapter=adapter,
-                            budget=budget,
-                            split_name=split.name,
-                            seed=cfg.seed,
-                            cache_mode=cfg.cache_mode,
-                            max_verifier_rejections=cfg.max_verifier_rejections,
-                            outcomes_jsonl=outcomes_path,
-                            traces_jsonl=traces_path,
-                            token_counter=token_counter,
-                        )
-                    else:
-                        all_outcomes += run_baseline_on_queries(
-                            method,
-                            _baseline_runner(method, comps, adapter, cfg),
-                            queries,
-                            split_name=split.name,
-                            outcomes_jsonl=outcomes_path,
-                        )
 
+                        def _agent_chunk(
+                            chunk: list[EvalQuery],
+                            comps: GraphComponents = comps,
+                            split: PhaseASplit = split,
+                        ) -> list[QueryOutcome]:
+                            return run_agent_on_queries(
+                                comps,
+                                chunk,
+                                llm_adapter=adapter,
+                                budget=budget,
+                                split_name=split.name,
+                                seed=cfg.seed,
+                                cache_mode=cfg.cache_mode,
+                                max_verifier_rejections=cfg.max_verifier_rejections,
+                                outcomes_jsonl=outcomes_path,
+                                traces_jsonl=traces_path,
+                                token_counter=token_counter,
+                            )
+
+                        _run_parallel(todo[method], cfg.workers, _agent_chunk)
+                    else:
+
+                        def _baseline_chunk(
+                            chunk: list[EvalQuery],
+                            method: MethodName = method,
+                            comps: GraphComponents = comps,
+                            split: PhaseASplit = split,
+                        ) -> list[QueryOutcome]:
+                            return run_baseline_on_queries(
+                                method,
+                                _baseline_runner(method, comps, adapter, cfg, split),
+                                chunk,
+                                split_name=split.name,
+                                outcomes_jsonl=outcomes_path,
+                            )
+
+                        _run_parallel(todo[method], cfg.workers, _baseline_chunk)
+
+    return write_summary(cfg, run_dir, limit_per_split=limit_per_split, model_id=profile.model_id)
+
+
+def write_summary(
+    cfg: PhaseAConfig,
+    run_dir: Path,
+    *,
+    limit_per_split: int | None = None,
+    model_id: str | None = None,
+) -> dict[str, Any]:
+    """Summary over every outcome in run_dir/outcomes.jsonl (also after a resumed run)."""
+    all_outcomes = read_outcomes(run_dir / "outcomes.jsonl")
     summary = {
         "experiment": cfg.experiment_name,
         "git_sha": _git_sha(),
-        "model_id": profile.model_id,
+        "model_id": model_id,
         "model_profile": cfg.model_profile,
         "seed": cfg.seed,
         "n_trajectories": cfg.n_trajectories,
         "max_steps": cfg.max_steps,
+        "workers": cfg.workers,
         "clause_planning": cfg.clause_planning,
         "regime_a_compile_first": cfg.regime_a_compile_first,
         "mention_grounding": cfg.mention_grounding,

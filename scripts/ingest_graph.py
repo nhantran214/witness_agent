@@ -115,6 +115,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="local",
         help="Pinned HuggingFace dataset commit SHA",
     )
+    parser.add_argument(
+        "--max-parity-failures",
+        type=int,
+        default=0,
+        help="Test graphs: seal even if up to N gold queries re-execute to a different result "
+        "than the released answer (logged; methods are scored against the released answer).",
+    )
     parser.add_argument("--embedder", choices=("qwen3", "hash_test"), default="qwen3")
     parser.add_argument("--embed-device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument(
@@ -235,7 +242,13 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         print(report.to_safe_json())
                         if not report.passed_gate:
-                            return 2
+                            if report.failed > args.max_parity_failures:
+                                return 2
+                            print(
+                                f"PARITY TOLERANCE: sealing with {report.failed} gold "
+                                f"mismatch(es) <= --max-parity-failures "
+                                f"{args.max_parity_failures}"
+                            )
                     else:
                         dev_report = run_cypherbench_dev_parity(
                             args.graph, cb_bundle.questions, executor
