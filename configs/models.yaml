@@ -97,7 +97,7 @@ profiles:
     tier: "local_vllm"
     provider: "vllm"
     model_id: "Qwen/Qwen3-14B-AWQ"
-    base_url: "http://127.0.0.1:8000/v1"
+    base_url: "http://127.0.0.1:8010/v1"
     api_key_env: "VLLM_API_KEY"
     enable_prefix_caching: true
     guided_decoding_backend: "xgrammar"
@@ -114,7 +114,7 @@ profiles:
       - "--host"
       - "127.0.0.1"
       - "--port"
-      - "8000"
+      - "8010"
       - "--quantization"
       - "awq_marlin"
       - "--enable-prefix-caching"
@@ -123,6 +123,10 @@ profiles:
       - '{"backend": "xgrammar"}'
       - "--kv-cache-dtype"
       - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
       # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
       # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
       - "--reasoning-parser"
