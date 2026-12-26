@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.fixtures.budgets import legacy_budget
 from witness_rag.contracts.clauses import OutputMode
 from witness_rag.llm.adapter import load_models_config
 from witness_rag.runtime.query_sets import (
@@ -37,7 +38,9 @@ def test_local_vllm_launch_args_are_safe_and_current() -> None:
         # Removed in recent vLLM; structured outputs are configured server-side instead.
         assert "--guided-decoding-backend" not in args, prof.profile_name
         assert "--structured-outputs-config" in args, prof.profile_name
-        assert "--kv-cache-dtype" in args, prof.profile_name
+        # gpt-oss keeps vLLM's default (unquantized) KV cache; every other profile pins fp8.
+        if not prof.model_id.startswith("openai/gpt-oss"):
+            assert "--kv-cache-dtype" in args, prof.profile_name
 
 
 @pytest.mark.skipif(not VLLM_BIN.exists(), reason="isolated .venv-vllm not installed")
@@ -201,7 +204,6 @@ def _call(op: str, args: dict, call_id: str) -> dict:  # type: ignore[type-arg]
 
 
 def test_run_agent_on_queries_scores_and_persists(tmp_path: Path) -> None:
-    from witness_rag.agent.orchestrator import AgentBudgetConfig
     from witness_rag.contracts.clauses import QueryRequest
     from witness_rag.llm.adapter import DeterministicMockLLMAdapter
     from witness_rag.runtime.live_runner import run_agent_on_queries
@@ -228,7 +230,7 @@ def test_run_agent_on_queries_scores_and_persists(tmp_path: Path) -> None:
         _diamond_components(),
         [q],
         llm_adapter=DeterministicMockLLMAdapter(script=script, model_id="mock"),
-        budget=AgentBudgetConfig(max_steps=10),
+        budget=legacy_budget(max_steps=10),
         split_name="dev",
         seed=42,
         outcomes_jsonl=tmp_path / "outcomes.jsonl",
@@ -245,7 +247,6 @@ def test_run_agent_on_queries_scores_and_persists(tmp_path: Path) -> None:
 
 
 def test_run_agent_on_queries_records_oom_without_crashing(tmp_path: Path) -> None:
-    from witness_rag.agent.orchestrator import AgentBudgetConfig
     from witness_rag.contracts.clauses import QueryRequest
     from witness_rag.runtime.live_runner import run_agent_on_queries
     from witness_rag.runtime.query_sets import EvalQuery
@@ -265,7 +266,7 @@ def test_run_agent_on_queries_records_oom_without_crashing(tmp_path: Path) -> No
     )
     (o,) = run_agent_on_queries(
         _diamond_components(), [q], llm_adapter=_OomAdapter(),  # type: ignore[arg-type]
-        budget=AgentBudgetConfig(max_steps=3), split_name="dev", seed=1,
+        budget=legacy_budget(max_steps=3), split_name="dev", seed=1,
     )
     assert o.status == "OOM_ERROR" and o.oom is True
     assert o.scores["hit@1"] == 0.0

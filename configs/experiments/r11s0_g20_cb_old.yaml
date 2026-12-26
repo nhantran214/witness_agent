@@ -1,0 +1,80 @@
+# Round 11 step 0 (docs/round11_notes.md): do the defaults tuned on Qwen3-14B carry over to gpt_oss_20b_ab?
+# Arm old: configuration committed in 22f1da2, i.e. before any tuning on Qwen3-14B. Code frozen in artifacts/ab_src/r11s0. Chain: scripts/r11s0.sh.
+experiment_name: r11s0_g20_cb_old
+model_profile: gpt_oss_20b_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 47
+embedder_device: cuda
+workers: 4
+cache_mode: read_write
+cache_db_path: artifacts/cache/r11s0_g20_cb_old.sqlite
+run_dir: artifacts/runs/r11s0_g20_cb_old
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: cypherbench_art_dev
+  benchmark: cypherbench
+  dataset: art
+  split: dev
+  graph_profile: cypherbench_art
+  num_queries: 100
+  exclude_query_ids_path: configs/query_sets/cypherbench_art_dev_r11_exclude.txt
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_art
+- name: cypherbench_soccer_dev
+  benchmark: cypherbench
+  dataset: soccer
+  split: dev
+  graph_profile: cypherbench_soccer
+  num_queries: 100
+  exclude_query_ids_path: configs/query_sets/cypherbench_soccer_dev_r11_exclude.txt
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_soccer
+- name: cypherbench_terrorist_attack_dev
+  benchmark: cypherbench
+  dataset: terrorist_attack
+  split: dev
+  graph_profile: cypherbench_terrorist_attack
+  num_queries: 100
+  exclude_query_ids_path: configs/query_sets/cypherbench_terrorist_attack_dev_r11_exclude.txt
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_terrorist_attack
+clause_planning: llm
+regime_a_compile_first: true
+mention_grounding: true
+answer_shaping: true
+question_rank_scoring: true
+relaxed_empty_ranking: true
+max_total_tokens: 160000
+answer_type_guard: true
+witness_rerank_mode: llm_listwise
+prefetch_answer_type: false
+inline_spot_check: false
+json_repair: false
+clean_history: false
+terse_submit: false
+pre_ground_anchors: false
+anchor_completion_max: 25
+closure_top_k: 25
+tier2_clause_evidence: false
+auto_submit: false
+stall_stop_after: 0
+close_after_rejection: false
+drop_sort_key: false
+answer_shape_checks: false
+distinct_by_node: false
+auto_submit_b: false
+ast_repair_v2: false
+superlative_one: false
+schema_path_hints: false
+ast_repair_v3: false
+ast_repair_v4: false
+tier2_top_m: 25
+tier2_max_prompt_tokens: 4000
+plan_semantic_soft: false
+plan_attr_schema_check: false
+anchor_completion: false
+traj_exemplars_k: 0
+# Ran before ast_repair_v5 became the CypherBench default (2026-12-25).
+ast_repair_v5: false

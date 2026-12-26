@@ -17,6 +17,8 @@ from typing import Any, Literal
 from witness_rag.compiler.ast_compiler import AstCypherCompiler, CompiledQuery
 from witness_rag.compiler.sandbox import CypherSandbox, ExplainPlanNode, ExplainSummary
 from witness_rag.contracts.clauses import DomainId, GraphManifest
+from witness_rag.contracts.graph_evidence import GraphCandidate, GraphLink
+from witness_rag.contracts.witness import WitnessEdge, WitnessNode
 from witness_rag.ingest.csv_exporter import NormalizedGraph
 from witness_rag.neo4j.client import QueryExecutionResult
 from witness_rag.neo4j.schema_registry import SchemaSymbolRegistry
@@ -283,6 +285,57 @@ class InMemoryMicroGraphClient:
 
         self.query_count: int = 0
         self.executed_queries: list[str] = []
+        self.max_rows_requested: list[int | None] = []
+
+    def name_index(self, labels: Sequence[str]) -> list[tuple[str, str, DomainId, str]]:
+        """(name, element_id, domain_id, label) of named nodes (mirrors ReadOnlyNeo4jClient)."""
+        out: list[tuple[str, str, DomainId, str]] = []
+        for label in labels:
+            for node in self.nodes_by_label.get(label, []):
+                name = node.props.get("name")
+                if name is not None:
+                    out.append((name, node.element_id, node.domain_id, label))
+        return out
+
+    def edges_between(
+        self, left: Sequence[str], right: Sequence[str], *, limit: int
+    ) -> list[tuple[str, str, str, str]]:
+        """One edge per connected (left, right) pair (mirrors ReadOnlyNeo4jClient)."""
+        best: dict[tuple[str, str], tuple[str, str]] = {}
+        for edge in self.edges_by_id.values():
+            for a, b in {(edge.src_eid, edge.dst_eid), (edge.dst_eid, edge.src_eid)}:
+                if a in left and b in right:
+                    found = (edge.rel_type, edge.edge_id)
+                    best[(a, b)] = min(best.get((a, b), found), found)
+        return [(a, b, rel, eid) for (a, b), (rel, eid) in sorted(best.items())][:limit]
+
+    def common_neighbours(
+        self, mentions: Mapping[str, str], labels: Sequence[str], *, hub_cap: int
+    ) -> list[GraphCandidate]:
+        """Mirrors ReadOnlyNeo4jClient.common_neighbours."""
+
+        def node(eid: str) -> WitnessNode:
+            n = self.nodes_by_eid[eid]
+            return WitnessNode(domain_id=n.domain_id, element_id=eid, labels=n.labels,
+                               projected_props={"name": n.props["name"]})
+
+        links: dict[str, list[GraphLink]] = defaultdict(list)
+        for mid in sorted(mentions):
+            near: dict[str, _MemEdge] = {}
+            edges = [*self.out_edges[mid], *self.in_edges[mid]]
+            for e in sorted(edges, key=lambda e: (e.rel_type, e.edge_id)):
+                near.setdefault(e.dst_eid if e.src_eid == mid else e.src_eid, e)
+            if len(near) > hub_cap:
+                continue
+            for eid, e in near.items():
+                if eid != mid and set(labels) <= set(self.nodes_by_eid[eid].labels):
+                    links[eid].append(GraphLink(
+                        mention=mentions[mid], node=node(mid),
+                        edge=WitnessEdge(edge_id=e.edge_id, src=e.src_eid, tgt=e.dst_eid,
+                                         rel_type=e.rel_type)))
+        found = [GraphCandidate(node=node(eid), links=tuple(ls)) for eid, ls in links.items()]
+        found = [c for c in found if c.names() >= 2]
+        return sorted(found, key=lambda c: (-c.names(), c.node.element_id))[:2]
 
     def element_id_for(self, domain_id: DomainId) -> str:
         return self.eid_by_domain_id[domain_id]
@@ -293,13 +346,18 @@ class InMemoryMicroGraphClient:
         params: Mapping[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        max_rows: int | None = None,
+        retry: bool = True,
     ) -> QueryExecutionResult:
-        del timeout_s
+        del timeout_s, retry
         self.sandbox.validate_static(cypher)
         t0 = time.perf_counter()
         self.query_count += 1
         self.executed_queries.append(cypher)
+        self.max_rows_requested.append(max_rows)
         rows = self._eval_cypher(cypher.strip(), dict(params or {}))
+        if max_rows is not None:
+            rows = rows[:max_rows]
         elapsed = (time.perf_counter() - t0) * 1000.0
         return QueryExecutionResult(
             rows=rows,
@@ -317,11 +375,14 @@ class InMemoryMicroGraphClient:
         compiled: CompiledQuery,
         *,
         timeout_s: float | None = None,
+        max_rows: int | None = None,
     ) -> QueryExecutionResult:
-        res = self.execute_read_safe(compiled.cypher, compiled.params, timeout_s=timeout_s)
+        res = self.execute_read_safe(
+            compiled.cypher, compiled.params, timeout_s=timeout_s, max_rows=max_rows
+        )
         if not res.rows and compiled.needs_reverse_probe and compiled.reverse_cypher:
             rev = self.execute_read_safe(
-                compiled.reverse_cypher, compiled.params, timeout_s=timeout_s
+                compiled.reverse_cypher, compiled.params, timeout_s=timeout_s, max_rows=max_rows
             )
             return QueryExecutionResult(
                 rows=rev.rows,
@@ -348,6 +409,15 @@ class InMemoryMicroGraphClient:
     # Core Cypher dispatcher for AstCypherCompiler outputs
     # ------------------------------------------------------------------
     def _eval_cypher(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if cypher.startswith("UNWIND $ids AS id MATCH ()-[r]->()"):
+            return self._eval_edges_by_id(params)
+        if cypher.startswith("MATCH (n:") and " IN $names RETURN elementId(n) " in cypher:
+            label = _unbacktick(cypher[len("MATCH (n:"): cypher.index(")")])
+            return [
+                {"element_id": n.element_id, "name": n.props["name"]}
+                for n in self.nodes_by_label.get(label, ())
+                if n.props.get("name") in params["names"]
+            ]
         cypher = _desugar_element_id_seeds(cypher)
         if cypher.startswith("CALL db.index.fulltext.queryNodes("):
             return self._eval_fulltext(cypher, params)
@@ -371,7 +441,46 @@ class InMemoryMicroGraphClient:
             return self._eval_check_absence(cypher, params)
         if " AS score LIMIT " in cypher:
             return self._eval_exact_prop(cypher, params)
+        if cypher.endswith(" AS answer") and " AS pair " in cypher:
+            return self._eval_compare(cypher, params)
         return self._eval_aggregate_project(cypher, params)
+
+    def _eval_edges_by_id(self, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        edges = self.edges_by_id
+        return [
+            {"edge_id": i, "src": edges[i].src_eid, "tgt": edges[i].dst_eid,
+             "rel_type": edges[i].rel_type, "props": dict(edges[i].props)}
+            for i in params["ids"] if i in edges
+        ]
+
+    _COMPARE_RE = re.compile(
+        r"^MATCH \((\w+):`([^`]+)`\) WHERE \w+\.`name` IN \[\$(p_\d+), \$(p_\d+)\] "
+        r"WITH collect.* RETURN (.+) AS answer$"
+    )
+
+    def _eval_compare(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """AstCypherCompiler._compile_comparison: two named nodes, one compared property."""
+        m = self._COMPARE_RE.match(cypher)
+        if m is None:
+            raise ValueError(f"Unsupported comparison query: {cypher!r}")
+        _, label, pa, pb, expr = m.groups()
+        prop = re.search(r"\.`([^`]+)`", expr)
+        assert prop is not None
+        rows: list[dict[str, Any]] = []
+        nodes = self.nodes_by_label.get(label, ())
+        for a in (n for n in nodes if n.props.get("name") == params[pa]):
+            for b in (n for n in nodes if n.props.get("name") == params[pb]):
+                x, y = a.props.get(prop.group(1)), b.props.get(prop.group(1))
+                if " - " in expr and not expr.startswith("CASE"):
+                    val: Any = x - y
+                elif expr.startswith("CASE WHEN") and " > " in expr:
+                    val = a.props["name"] if x > y else b.props["name"]
+                elif expr.startswith("CASE WHEN"):
+                    val = a.props["name"] if x < y else b.props["name"]
+                else:
+                    val = x == y
+                rows.append({"answer": val})
+        return rows
 
     # ------------------------------------------------------------------
     # Predicate evaluator
@@ -562,6 +671,18 @@ class InMemoryMicroGraphClient:
                 if target_label is None or target_label in src.labels:
                     results.append((e, src))
         return results
+
+    def _first_alternative(self, pattern: str, ids: str, env: Mapping[str, Any],
+                           params: Mapping[str, Any]) -> list[str] | None:
+        """`head([pattern WHERE ... | [elementId(rel), elementId(target)]])`."""
+        pat, _, where = pattern.partition(" WHERE ")
+        src_var, _, rel_type, direction, _, dst_var, dst_lbl = _parse_rel_pattern(pat)
+        rel_var = _extract_rel_var(pat)
+        assert ids == f"[elementId({rel_var}), elementId({dst_var})]"
+        for edge, node in self._step_edges(env[src_var].element_id, rel_type, direction, dst_lbl):
+            if self._eval_where(where or None, {**env, dst_var: node, rel_var: edge}, params):
+                return [edge.edge_id, node.element_id]
+        return None
 
     def _eval_exists_subquery(
         self,
@@ -1067,6 +1188,11 @@ class InMemoryMicroGraphClient:
         # Parse trailing LIMIT and ORDER BY cleanly.
         rest = cypher.strip()
         limit: int | None = None
+        # Witness query: `... WITH * WHERE <kept rows> RETURN ..., [ids] AS `__d` LIMIT n`. The
+        # row filter only saves work, so it is skipped here.
+        rest = re.sub(r" WITH \* WHERE .+? RETURN ", " RETURN ", rest)
+        if m_int := re.search(r"\s+LIMIT\s+(\d+)$", rest):
+            limit, rest = int(m_int.group(1)), rest[: m_int.start()]
         m_lim = re.search(r"\s+LIMIT\s+\$(p_\d+)$", rest)
         if m_lim:
             limit = int(params[m_lim.group(1)])
@@ -1169,6 +1295,14 @@ class InMemoryMicroGraphClient:
             e = expr.strip()
             if e in env:
                 return env[e]
+            if e.startswith("["):
+                return [_eval_scalar_expr(x, env) for x in _split_top_level(e[1:-1], ",")]
+            if e.startswith("elementId("):
+                bound = env.get(e[len("elementId("):-1])
+                return getattr(bound, "element_id", None) or getattr(bound, "edge_id", None)
+            if e.startswith("head(["):
+                pattern, _, ids = e[len("head(["):-2].rpartition(" | ")
+                return self._first_alternative(pattern, ids, env, params)
             m_prop = re.match(r"^([A-Za-z_]\w*)\.`([^`]+)`$", e)
             if m_prop:
                 return self._get_var_prop(env, m_prop.group(1), m_prop.group(2))

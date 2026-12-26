@@ -86,7 +86,8 @@ class NameIndex:
                 compiled = compiler.compile_sample_values(
                     label, "name", limit=_MAX_NAMES_PER_LABEL
                 )
-                result = client.execute_compiled(compiled)
+                # Its own LIMIT, not the 200k-row cap for model ASTs (round 6 §10).
+                result = client.execute_compiled(compiled, max_rows=_MAX_NAMES_PER_LABEL)
             except Exception:  # noqa: BLE001 - linking is advisory; skip unreadable labels
                 continue
             rows.extend((r["value"], (label,)) for r in result.rows if r.get("value"))

@@ -39,6 +39,60 @@ profiles:
     max_tokens: 1024
     timeout_s: 60.0
 
+  # Gemini stand-in for gpt-4.1 while no OpenAI key is available (STaRK test-0.1 witness only).
+  # Chosen as the served Gemini model closest to gpt-4.1 on Artificial Analysis' benchmarks
+  # (2026-12-05): GPQA 62.5 vs 66.6, IFBench 49.9 vs 43.0, LiveCodeBench 59.3 vs 45.7, AIME25
+  # 53.3 vs 34.7, HLE 6.8 vs 4.2, MMMU-Pro 58.2 vs 61.2, LCR 55.7 vs 68.3, tau2 18.4 vs 47.1,
+  # Terminal-Bench Hard 4.5 vs 13.6 (higher on 4, lower on 5). Same generation (Jun 2025 vs
+  # Apr 2025). Every other served Gemini (3.x Flash/Flash-Lite, 4.x) scores far above gpt-4.1.
+  # Those are the "Reasoning" scores: 2.5 Flash-Lite does not think unless asked, so thinking
+  # is set explicitly (`medium` = 8,192-token budget); thinking tokens count against max_tokens.
+  # Access needs prior Gemini 2.5 usage on the Google project. The server may ignore
+  # temperature, so replies are not deterministic. The agent runs only the first of parallel
+  # tool calls, so the history keeps that one call per message.
+  gemini-2.5-flash-lite:
+    tier: "commercial"
+    provider: "openai"
+    model_id: "gemini-2.5-flash-lite"
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    api_key_env: "GEMINI_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: null
+    max_model_len: 1000000
+    gpu_memory_utilization: null
+    max_concurrent_trajectories: 4
+    temperature: 0.0
+    max_tokens: 16384
+    timeout_s: 180.0
+    reasoning_effort: "medium"
+    single_tool_call_per_message: true
+    send_seed: false
+
+  # Cheaper current-generation Gemini, chosen by the user over gemini-2.5-flash-lite
+  # (2026-12-05): $0.30 / $2.50 per 1M tokens. It is stronger than gpt-4.1 on Artificial
+  # Analysis (GPQA 83.8 vs 66.6, LCR 76.0 vs 68.3, HLE 18.8 vs 4.2, MMMU-Pro 79.0 vs 61.2), so
+  # it is not a same-strength stand-in. Default thinking is `minimal`; Google's migration guide
+  # asks for `medium` or `high` for tool-calling agents ("to prevent premature tool
+  # termination"), hence `medium`. The API ignores temperature and rejects `seed`; thought
+  # signatures on tool calls are sent back unchanged.
+  gemini-3.5-flash-lite:
+    tier: "commercial"
+    provider: "openai"
+    model_id: "gemini-3.5-flash-lite"
+    base_url: "https://generativelanguage.googleapis.com/v1beta/openai"
+    api_key_env: "GEMINI_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: null
+    max_model_len: 1000000
+    gpu_memory_utilization: null
+    max_concurrent_trajectories: 4
+    temperature: 0.0
+    max_tokens: 16384
+    timeout_s: 180.0
+    reasoning_effort: "medium"
+    single_tool_call_per_message: true
+    send_seed: false
+
   # Snapshots used by the published tables (see README "Chon LLM"). Keys come from the
   # environment only; leave the variable empty in .env until you have the key.
   gpt-4o-2024-08-06:
@@ -93,6 +147,100 @@ profiles:
   # ------------------------------------------------------------------
   # Local vLLM tier (RTX 5070 Ti 16 GiB VRAM — loopback 127.0.0.1 only)
   # ------------------------------------------------------------------
+  # Second open-weight backbone (same budget as qwen3_14b_awq: 16K context, 2 sequences,
+  # temperature 0). CypherBench paper Table 3 reports llama3.1-8b zero-shot EX 18.82.
+  # Gated on Hugging Face: the machine's HF token must have accepted the Llama 3.1 license.
+  llama3_1_8b:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "meta-llama/Llama-3.1-8B-Instruct"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    # Its chat template rejects assistant messages with more than one tool call.
+    single_tool_call_per_message: true
+    # It passes list/object/null tool arguments as strings (`"['c1']"`, `"None"`).
+    coerce_stringified_tool_args: true
+    # Its template renders the tool schemas indented: 7,871 tokens vs 5,982 counted as
+    # compact JSON. 512 (default) + 1,889 rounded up keeps prompts inside the 16K window.
+    prompt_template_margin: 2560
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    gpu_memory_utilization: 0.82
+    max_concurrent_trajectories: 2
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--dtype"
+      - "bfloat16"
+      - "--enable-prefix-caching"
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.82"
+      - "--max-num-seqs"
+      - "2"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "llama3_json"
+
+  # Round 11 cross-LLM checks (docs/round11_notes.md): llama3_1_8b for 4 workers on the 48 GB card.
+  llama3_1_8b_ab:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "meta-llama/Llama-3.1-8B-Instruct"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    # Its chat template rejects assistant messages with more than one tool call.
+    single_tool_call_per_message: true
+    # It passes list/object/null tool arguments as strings (`"['c1']"`, `"None"`).
+    coerce_stringified_tool_args: true
+    # Its template renders the tool schemas indented: 7,871 tokens vs 5,982 counted as
+    # compact JSON. 512 (default) + 1,889 rounded up keeps prompts inside the 16K window.
+    prompt_template_margin: 2560
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    gpu_memory_utilization: 0.60
+    max_concurrent_trajectories: 8
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--dtype"
+      - "bfloat16"
+      - "--enable-prefix-caching"
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.60"
+      - "--max-num-seqs"
+      - "8"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "llama3_json"
+
   qwen3_14b_awq:
     tier: "local_vllm"
     provider: "vllm"
@@ -142,6 +290,523 @@ profiles:
       - "--enable-auto-tool-choice"
       - "--tool-call-parser"
       - "hermes"
+      # No n-gram speculative decoding: on a clean GPU it slows generation 10-11% on STaRK val
+      # (122 -> 108 tok/s with 2 running, docs/latency_group5.md), more than it saves.
+
+  # Latency A/B (docs/latency_group1.md): qwen3_14b_awq on a GPU shared with another
+  # project (~20 GB in use), so less vLLM memory, and 4 sequences so the prefetched
+  # answer-type call does not queue. Both arms use this profile.
+  qwen3_14b_awq_ab:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-14B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
+    gpu_memory_utilization: 0.45
+    # = vLLM --max-num-seqs: 2 workers plus the prefetched answer-type call.
+    max_concurrent_trajectories: 4
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.45"
+      - "--max-num-seqs"
+      - "4"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+
+  # Latency group 3 A/B (docs/latency_group3.md): qwen3_14b_awq_ab + n-gram (prompt-lookup)
+  # speculative decoding. Greedy sampling, so accepted drafts do not change the output.
+  qwen3_14b_awq_ab_ngram:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-14B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
+    gpu_memory_utilization: 0.45
+    # = vLLM --max-num-seqs: 2 workers plus the prefetched answer-type call.
+    max_concurrent_trajectories: 4
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.45"
+      - "--max-num-seqs"
+      - "4"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+      - "--speculative-config"
+      - '{"method": "ngram", "num_speculative_tokens": 5, "prompt_lookup_max": 4, "prompt_lookup_min": 2}'
+
+  # Same as qwen3_14b_awq_ab_ngram with 2 draft tokens (docs/latency_group3.md, K sweep).
+  qwen3_14b_awq_ab_ngram_k2:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-14B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
+    gpu_memory_utilization: 0.45
+    # = vLLM --max-num-seqs: 2 workers plus the prefetched answer-type call.
+    max_concurrent_trajectories: 4
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.45"
+      - "--max-num-seqs"
+      - "4"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+      - "--speculative-config"
+      - '{"method": "ngram", "num_speculative_tokens": 2, "prompt_lookup_max": 4, "prompt_lookup_min": 2}'
+
+  # Same as qwen3_14b_awq_ab_ngram with 3 draft tokens (docs/latency_group3.md, K sweep).
+  qwen3_14b_awq_ab_ngram_k3:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-14B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
+    gpu_memory_utilization: 0.45
+    # = vLLM --max-num-seqs: 2 workers plus the prefetched answer-type call.
+    max_concurrent_trajectories: 4
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.45"
+      - "--max-num-seqs"
+      - "4"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+      - "--speculative-config"
+      - '{"method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 4, "prompt_lookup_min": 2}'
+
+  # Backbone diagnostic (docs/backbone_diagnostic.md): the Qwen3 scale ladder 8B / 14B / 32B.
+  # Same chat template, tool parser, quantization and budget as qwen3_14b_awq; only the
+  # weights differ, so prompts are byte-identical.
+  qwen3_32b_awq:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-32B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
+    gpu_memory_utilization: 0.82
+    # = vLLM --max-num-seqs: lets `workers: 2` keep two requests in flight.
+    max_concurrent_trajectories: 2
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.82"
+      - "--max-num-seqs"
+      - "2"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+
+  # Round 11 cross-LLM checks (docs/round11_notes.md): the non-Qwen model for CypherBench, where
+  # Llama-3.1-8B cannot write the query AST (docs/backbone_diagnostic.md §8). Reasoning cannot be
+  # turned off, so low effort and 2,048 output tokens; the prompt budget equals qwen3_14b_awq's
+  # (17,408 - 2,048 = 16,384 - 1,024). FlashInfer's crash only concerns fp8 KV, not used here.
+  gpt_oss_20b_ab:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "openai/gpt-oss-20b"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    single_tool_call_per_message: true
+    reasoning_effort: "low"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 17408
+    gpu_memory_utilization: 0.60
+    max_concurrent_trajectories: 8
+    temperature: 0.0
+    max_tokens: 2048
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--enable-prefix-caching"
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--reasoning-parser"
+      - "openai_gptoss"
+      - "--max-model-len"
+      - "17408"
+      - "--gpu-memory-utilization"
+      - "0.60"
+      - "--max-num-seqs"
+      - "8"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "openai"
+
+  # Round 11 cross-LLM checks (docs/round11_notes.md): qwen3_32b_awq for 4 workers on the 48 GB card.
+  qwen3_32b_awq_ab:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-32B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    gpu_memory_utilization: 0.80
+    max_concurrent_trajectories: 8
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.80"
+      - "--max-num-seqs"
+      - "8"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+
+  qwen3_8b_awq:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-8B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
+    gpu_memory_utilization: 0.82
+    # = vLLM --max-num-seqs: lets `workers: 2` keep two requests in flight.
+    max_concurrent_trajectories: 2
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.82"
+      - "--max-num-seqs"
+      - "2"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+
+  # Constrained-decoding ablations of the diagnostic (tool_choice=required on every agent turn).
+  qwen3_14b_awq_constrained:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-14B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    # Ablation: tool calls decoded under the tools' JSON schemas (see default_tool_choice).
+    default_tool_choice: "required"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    # 0.88 OOMs during vLLM startup profiling on a 16 GiB card that also drives a display.
+    gpu_memory_utilization: 0.82
+    # = vLLM --max-num-seqs: lets `workers: 2` keep two requests in flight.
+    max_concurrent_trajectories: 2
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      # vLLM 0.32 applies tool_choice through xgrammar structural tags; at the default strict
+      # level (auto) only the call envelope and function name are constrained. `parameter`
+      # also pins every argument to the tool's JSON schema.
+      - "--tool-strict-level"
+      - "parameter"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.82"
+      - "--max-num-seqs"
+      - "2"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+
+  llama3_1_8b_constrained:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "meta-llama/Llama-3.1-8B-Instruct"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    # Ablation: tool calls decoded under the tools' JSON schemas (see default_tool_choice).
+    default_tool_choice: "required"
+    # Its chat template rejects assistant messages with more than one tool call.
+    single_tool_call_per_message: true
+    # It passes list/object/null tool arguments as strings (`"['c1']"`, `"None"`).
+    coerce_stringified_tool_args: true
+    # Its template renders the tool schemas indented: 7,871 tokens vs 5,982 counted as
+    # compact JSON. 512 (default) + 1,889 rounded up keeps prompts inside the 16K window.
+    prompt_template_margin: 2560
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    gpu_memory_utilization: 0.82
+    max_concurrent_trajectories: 2
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      # vLLM 0.32 applies tool_choice through xgrammar structural tags; at the default strict
+      # level (auto) only the call envelope and function name are constrained. `parameter`
+      # also pins every argument to the tool's JSON schema.
+      - "--tool-strict-level"
+      - "parameter"
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--dtype"
+      - "bfloat16"
+      - "--enable-prefix-caching"
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.82"
+      - "--max-num-seqs"
+      - "2"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "llama3_json"
 
   gpt_oss_20b_mxfp4:
     tier: "local_vllm"
@@ -181,3 +846,101 @@ profiles:
       - "--enable-auto-tool-choice"
       - "--tool-call-parser"
       - "openai"
+
+  # Submission runs (docs/submission_runs.md): the same models with room for 12 requests, for runs
+  # whose wall-clock time is not reported (baselines with several agents, ablations).
+  qwen3_14b_awq_par:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-14B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    gpu_memory_utilization: 0.70
+    max_concurrent_trajectories: 12
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.70"
+      - "--max-num-seqs"
+      - "12"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"
+
+  qwen3_8b_awq_par:
+    tier: "local_vllm"
+    provider: "vllm"
+    model_id: "Qwen/Qwen3-8B-AWQ"
+    base_url: "http://127.0.0.1:8010/v1"
+    api_key_env: "VLLM_API_KEY"
+    enable_prefix_caching: true
+    guided_decoding_backend: "xgrammar"
+    max_model_len: 16384
+    gpu_memory_utilization: 0.70
+    max_concurrent_trajectories: 12
+    quantization: "awq_marlin"
+    temperature: 0.0
+    max_tokens: 1024
+    timeout_s: 120.0
+    vllm_launch_args:
+      - "--host"
+      - "127.0.0.1"
+      - "--port"
+      - "8010"
+      - "--quantization"
+      - "awq_marlin"
+      - "--enable-prefix-caching"
+      # vLLM >= 0.11 replaced --guided-decoding-backend with --structured-outputs-config.
+      - "--structured-outputs-config"
+      - '{"backend": "xgrammar"}'
+      - "--kv-cache-dtype"
+      - "fp8"
+      # vLLM 0.32 + FlashInfer 0.7 (cu129) on Ada sm89: BatchPrefillWithPagedKVCache with fp8 KV
+      # hits a CUDA illegal memory access once two requests run concurrently. Triton is stable.
+      - "--attention-backend"
+      - "TRITON_ATTN"
+      # Phase A runs Qwen3 in non-thinking mode (/no_think) for fast, deterministic turns;
+      # thinking output, if enabled later, is split out by the qwen3 reasoning parser.
+      - "--reasoning-parser"
+      - "qwen3"
+      - "--default-chat-template-kwargs"
+      - '{"enable_thinking": false}'
+      - "--max-model-len"
+      - "16384"
+      - "--gpu-memory-utilization"
+      - "0.70"
+      - "--max-num-seqs"
+      - "12"
+      - "--enable-auto-tool-choice"
+      - "--tool-call-parser"
+      - "hermes"

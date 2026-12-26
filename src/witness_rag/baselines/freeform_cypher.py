@@ -15,7 +15,7 @@ from witness_rag.compiler.sandbox import (
     ExplainCapableExecutor,
     SandboxViolationError,
 )
-from witness_rag.contracts.clauses import DomainId, QueryRequest
+from witness_rag.contracts.clauses import DomainId, OutputMode, QueryRequest
 from witness_rag.contracts.witness import CompletionStatus
 from witness_rag.llm.adapter import LLMAdapter
 from witness_rag.llm.prompts import (
@@ -92,28 +92,64 @@ def extract_cypher_from_response(content: str) -> str | None:
     return None
 
 
+def _ids_in_value(val: Any, domain_id_prop: str) -> list[DomainId]:
+    """Ids in one returned value: a scalar id, a node (property map) or a list of them."""
+    if isinstance(val, bool) or val is None:
+        return []
+    if isinstance(val, int):
+        return [val]
+    if isinstance(val, str):
+        return [val.strip()] if val.strip() else []
+    if isinstance(val, Mapping):
+        return _ids_in_value(val.get(domain_id_prop), domain_id_prop)
+    if isinstance(val, list | tuple):
+        return [i for v in val for i in _ids_in_value(v, domain_id_prop)]
+    return []
+
+
 def _extract_candidate_ids_from_rows(
     rows: tuple[dict[str, Any], ...],
     domain_id_prop: str,
 ) -> tuple[DomainId, ...]:
+    """Ranked node ids from result rows, in row order.
+
+    Per row, the first column that carries the graph's id property wins: a column named after
+    it (`node_idx`, `n.node_idx`, `drug_node_idx`, or `domain_id`), else a returned node or list
+    of nodes. A generic `id` column is not used: in STaRK it is the source database's id (e.g.
+    a DrugBank accession), not the node identifier the answers are scored on.
+    """
+
+    def _is_id_key(key: str) -> bool:
+        k = key.lower()
+        return k in (domain_id_prop, "domain_id") or k.endswith(
+            (f".{domain_id_prop}", f"_{domain_id_prop}")
+        )
+
     ids: list[DomainId] = []
     seen: set[DomainId] = set()
-    preferred_keys = (domain_id_prop, "domain_id", "node_idx", "eid", "id")
     for row in rows:
-        for key in preferred_keys:
-            val = row.get(key)
-            if isinstance(val, int) and not isinstance(val, bool):
-                if val not in seen:
-                    seen.add(val)
-                    ids.append(val)
-                break
-            if isinstance(val, str) and val.strip():
-                s = val.strip()
-                if s not in seen:
-                    seen.add(s)
-                    ids.append(s)
+        keyed = [v for k, v in row.items() if _is_id_key(str(k))]
+        nodes = [v for v in row.values() if isinstance(v, Mapping | list | tuple)]
+        for val in keyed + nodes:
+            found = _ids_in_value(val, domain_id_prop)
+            if found:
+                for did in found:
+                    if did not in seen:
+                        seen.add(did)
+                        ids.append(did)
                 break
     return tuple(ids)
+
+
+def _ranked_answer_instruction(domain_id_prop: str) -> str:
+    """Output contract for RANKED_ENTITIES questions: answers are scored by node id."""
+    return (
+        "Answer format: the answer is a list of nodes, scored by their identifier property "
+        f"`{domain_id_prop}`. RETURN that property of the answer nodes as a column named "
+        f"`{domain_id_prop}`, best answers first, e.g. "
+        f"`RETURN DISTINCT n.{domain_id_prop} AS {domain_id_prop} LIMIT 100`. "
+        "Names or other properties cannot be scored.\n"
+    )
 
 
 def _build_freeform_system_prompt(schema_registry: SchemaSymbolRegistry) -> str:
@@ -183,7 +219,12 @@ class FreeformCypherBaseline:
                     f"Query ID: {request.query_id}\n"
                     f"Output Mode: {request.output_mode.value}\n"
                     f"Question: {request.query}\n"
-                    "Generate a single read-only Cypher query to answer the question."
+                    + (
+                        _ranked_answer_instruction(self.schema_registry.domain_id_property)
+                        if request.output_mode == OutputMode.RANKED_ENTITIES
+                        else ""
+                    )
+                    + "Generate a single read-only Cypher query to answer the question."
                 ),
             },
         ]

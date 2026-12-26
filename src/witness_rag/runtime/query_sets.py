@@ -13,7 +13,9 @@ from witness_rag.ingest.stark_loader import load_stark_qa_splits
 
 # Development data allowed without an explicit flag (KTD7).
 STARK_DEV_SPLITS = frozenset({"train", "val"})
-CYPHERBENCH_DEV_GRAPHS = frozenset({"terrorist_attack"})
+# Graphs whose questions are in CypherBench's train.json (the released test.json covers the
+# other 7 graphs), so they can be used for development without touching the test split.
+CYPHERBENCH_DEV_GRAPHS = frozenset({"terrorist_attack", "art", "biology", "soccer"})
 
 
 class HeldOutSplitError(PermissionError):
@@ -85,11 +87,18 @@ def load_cypherbench_eval_queries(
     num_queries: int | None,
     seed: int,
     allow_test_eval: bool = False,
+    exclude_query_ids: frozenset[str] = frozenset(),
 ) -> list[EvalQuery]:
-    """Sample CypherBench questions of one graph (EXACT_TABLE contract) with gold rows."""
+    """Sample CypherBench questions of one graph (EXACT_TABLE contract) with gold rows.
+
+    `exclude_query_ids` are removed before sampling (e.g. dev questions used while tuning).
+    """
     if graph not in CYPHERBENCH_DEV_GRAPHS and not allow_test_eval:
         raise HeldOutSplitError(f"CypherBench graph {graph!r} is held out; pass allow_test_eval.")
-    questions = [q for q in load_cypherbench_questions(questions_path, graph_filter=graph)]
+    questions = [
+        q for q in load_cypherbench_questions(questions_path, graph_filter=graph)
+        if q.qid not in exclude_query_ids
+    ]
     out: list[EvalQuery] = []
     for q in _sample(questions, num_queries, seed):
         if q.answer_rows is None:

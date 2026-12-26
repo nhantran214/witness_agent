@@ -6,9 +6,10 @@ the official prompt over the candidate's document (text plus relations, `add_rel
 rank by `llm_score + 0.1 * (k - idx) / k`. If any reply has no parsable score, the official
 code falls back to the VSS ranking; this does the same.
 
-Differences from the official code: VSS is Qwen3-Embedding RRF over our identity and context
-channels (not ada-002 over the full document), and the document is the node's name, type,
-bounded context text and up to 10 neighbour names per relation.
+Differences from the official code: the first stage is Qwen3-Embedding instead of ada-002 (over
+the STaRK documents when the split sets `stark_protocol_index`, else over our identity and
+context channels), and the scored document is the node's name, type, bounded context text and
+up to 10 neighbour names per relation, so 20 documents fit the local model's context window.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from typing import Any
 
 from witness_rag.baselines.common import BaselineRunResult
 from witness_rag.baselines.hybrid_rag import HybridRAGBaseline
+from witness_rag.baselines.stark_protocol import StarkProtocolRetriever
 from witness_rag.cache.sqlite_cache import CacheMode
 from witness_rag.contracts.clauses import DomainId, QueryRequest
 from witness_rag.contracts.witness import CompletionStatus
@@ -77,7 +79,7 @@ class StarkLLMRerankerBaseline:
     def __init__(
         self,
         *,
-        vss: HybridRAGBaseline,
+        vss: HybridRAGBaseline | StarkProtocolRetriever,
         llm_adapter: LLMAdapter,
         client: GraphQueryClient,
         compiler: Any,

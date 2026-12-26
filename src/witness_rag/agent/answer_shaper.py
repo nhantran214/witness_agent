@@ -106,6 +106,57 @@ def parse_shaping_choice(
     return chosen, bool(payload.get("distinct", False))
 
 
+# Where a question starts to describe the order of its rows ('..., sorted by the number of
+# deaths', 'listed from the earliest to the latest date').
+_SORT_PHRASE_RE = re.compile(
+    r"\b(?:sorted|ordered|listed|ranked|arranged)\b"
+    r"|\bfrom (?:the )?(?:highest|lowest|most|fewest|least|earliest|latest|oldest|newest|"
+    r"largest|smallest|biggest)\b",
+    re.IGNORECASE,
+)
+_PROP_STOPWORDS = frozenset({"number", "of", "the", "count", "num"})
+
+
+def drop_sort_key_column(
+    question: str,
+    columns: Sequence[str],
+    rows: Sequence[Mapping[str, Any]],
+    sort_by: str | None,
+) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...], str | None]:
+    """Drop the ORDER BY column when the question only sorts by it.
+
+    'What are the names of attacks in X, sorted by the number of deaths?' asks for names; the
+    deaths column only orders them. The column is dropped when `sort_by` ('n0.number_of_deaths')
+    names exactly one column, the table has another column, and no word of the property
+    ('deaths') appears in the question before its sorting phrase. Returns (columns, rows, note).
+    """
+    cols = tuple(columns)
+    unchanged = (cols, tuple(dict(r) for r in rows), None)
+    if not sort_by or len(cols) < 2:
+        return unchanged
+    match = _SORT_PHRASE_RE.search(question)
+    if match is None:
+        return unchanged
+    var, _, prop = sort_by.rpartition(".")
+    matching = [
+        c for c in cols
+        if c == sort_by.replace(".", "_")
+        or (c.endswith("_" + prop) and (not var or c.startswith(var + "_")))
+    ]
+    if len(matching) != 1:
+        return unchanged
+    asked = question[: match.start()].lower()
+    words = [w for w in prop.lower().split("_") if w and w not in _PROP_STOPWORDS] or [prop]
+    if any(re.search(rf"\b{re.escape(w)}", asked) for w in words):
+        return unchanged
+    keep = tuple(c for c in cols if c != matching[0])
+    return (
+        keep,
+        tuple({c: r.get(c) for c in keep} for r in rows),
+        f"ANSWER_SHAPING: dropped sort-only column {matching[0]}.",
+    )
+
+
 def _row_key(row: Mapping[str, Any]) -> str:
     return json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
 

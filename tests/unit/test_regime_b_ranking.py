@@ -13,12 +13,13 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
+from tests.fixtures.budgets import legacy_budget
 from tests.unit.test_agent_orchestrator import (
     _anchor_alice_args,
     _make_diamond_components,
     _tool_call_step,
 )
-from witness_rag.agent.orchestrator import AgentBudgetConfig, WitnessAgentOrchestrator
+from witness_rag.agent.orchestrator import WitnessAgentOrchestrator
 from witness_rag.contracts.clauses import (
     Clause,
     ClauseMode,
@@ -74,7 +75,7 @@ def _orchestrator(script: list[Any], **budget: Any) -> tuple[WitnessAgentOrchest
     orch = WitnessAgentOrchestrator(
         llm_adapter=DeterministicMockLLMAdapter(script=script, model_id="mock-rank"),
         executor=executor, verifier=verifier, schema_registry=client.registry,
-        db_snapshot_id=snapshot_id, budget=AgentBudgetConfig(max_steps=10, **budget),
+        db_snapshot_id=snapshot_id, budget=legacy_budget(max_steps=10, **budget),
     )
     return orch, store
 

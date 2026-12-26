@@ -22,6 +22,7 @@ from witness_rag.contracts.clauses import (
     QueryRequest,
 )
 from witness_rag.contracts.cues import has_aggregation_cue
+from witness_rag.neo4j.schema_registry import SchemaRepairError, SchemaSymbolRegistry
 
 MAX_PLANNED_CLAUSES = 6
 
@@ -156,3 +157,70 @@ def parse_clause_plan(content: str) -> ClausePlan:
     if not clauses:
         raise ClausePlanningError("planner output has only output-only clauses")
     return ClausePlan(clauses=tuple(clauses))
+
+
+# Round 10 (docs/round10_notes.md §4-5). Properties every node carries for identity or provenance
+# bookkeeping (written by ingest, or copied from the source KB's node metadata): never a domain
+# attribute a question's condition can be checked against.
+METADATA_PROPERTIES = frozenset({
+    "id", "eid", "node_idx", "name", "identity_text", "context_text", "is_candidate",
+    "raw_node_type", "source", "type",
+})
+
+
+def _attribute_props(registry: SchemaSymbolRegistry, label: str) -> frozenset[str]:
+    return frozenset(registry.node_properties(label)) - METADATA_PROPERTIES
+
+
+def _role_label(registry: SchemaSymbolRegistry, role: str) -> str | None:
+    name = re.sub(r"[\s/-]+", "_", role.strip())
+    try:
+        return registry.resolve_label(name)
+    except SchemaRepairError:
+        return None
+
+
+def normalize_plan_modes(
+    plan: ClausePlan,
+    *,
+    output_mode: OutputMode,
+    schema_registry: SchemaSymbolRegistry,
+    semantic_soft: bool,
+    attr_schema_check: bool,
+) -> tuple[ClausePlan, list[str]]:
+    """Make the HARD/SOFT boundary of an LLM ClausePlan follow what the graph can prove.
+
+    Ranked (Regime B) plans only; exact-table plans are returned unchanged.
+    - semantic_soft (P1): SEMANTIC_TEXT is always SOFT, as the planning prompt defines it.
+    - attr_schema_check (P2): an ATTRIBUTE_PREDICATE whose label has no property besides
+      METADATA_PROPERTIES becomes SEMANTIC_TEXT SOFT. A target_role that names no label is
+      judged on the whole graph; without a property catalog nothing changes.
+    Returns the plan and one `PLAN_NORMALIZED` note per changed clause (kept in the trace).
+    """
+    if output_mode != OutputMode.RANKED_ENTITIES or not (semantic_soft or attr_schema_check):
+        return plan, []
+    has_catalog = any(schema_registry.node_properties(lb) for lb in schema_registry.labels)
+    graph_has_attrs = any(_attribute_props(schema_registry, lb) for lb in schema_registry.labels)
+    clauses: list[Clause] = []
+    notes: list[str] = []
+    for c in plan.clauses:
+        if semantic_soft and c.type == ClauseType.SEMANTIC_TEXT and c.mode == ClauseMode.HARD:
+            c = c.model_copy(update={"mode": ClauseMode.SOFT})
+            notes.append(f"PLAN_NORMALIZED: {c.clause_id} SEMANTIC_TEXT HARD->SOFT")
+        elif attr_schema_check and c.type == ClauseType.ATTRIBUTE_PREDICATE and has_catalog:
+            label = _role_label(schema_registry, c.target_role)
+            checkable = (
+                bool(_attribute_props(schema_registry, label)) if label else graph_has_attrs
+            )
+            if not checkable:
+                c = c.model_copy(
+                    update={"type": ClauseType.SEMANTIC_TEXT, "mode": ClauseMode.SOFT}
+                )
+                notes.append(
+                    f"PLAN_NORMALIZED: {c.clause_id} ATTRIBUTE_PREDICATE->SEMANTIC_TEXT SOFT "
+                    f"(no filterable property on {label or 'any label'})"
+                )
+        clauses.append(c)
+    if not notes:
+        return plan, []
+    return plan.model_copy(update={"clauses": tuple(clauses)}), notes

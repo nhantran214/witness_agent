@@ -2,6 +2,10 @@
 # Run the full benchmark evaluations (witness agent + same-backbone baselines) for one LLM.
 #
 #   ./run_all.sh --benchmark stark|cypherbench|all --model <profile in configs/models.yaml>
+#   ./run_all.sh --benchmark stark-test01 --model gpt-4.1   # witness only, STaRK test-0.1
+#   ./run_all.sh --benchmark cypherbench-test01 --model gemini-3.5-flash-lite   # witness, 10% CypherBench
+#   ./run_all.sh --benchmark diag --model qwen3_32b_awq     # backbone diagnostic (docs/)
+#   ./run_all.sh --benchmark rerank-val --model <profile>   # Tier-2 parser fix check, STaRK val 100
 #
 # Options:
 #   --workers N        concurrent queries per method (default: from the config, 2)
@@ -23,7 +27,7 @@ METHODS=()
 FRESH=0
 TAG=""
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,7 +47,14 @@ case "$BENCHMARK" in
   stark) BENCHES=(stark) ;;
   cypherbench) BENCHES=(cypherbench) ;;
   all) BENCHES=(stark cypherbench) ;;
-  *) echo "--benchmark must be stark, cypherbench or all" >&2; usage 1 ;;
+  stark-test01) BENCHES=(stark-test01) ;;
+  cypherbench-test01) BENCHES=(cypherbench-test01) ;;
+  diag-stark) BENCHES=(diag-stark) ;;
+  diag-cypherbench) BENCHES=(diag-cypherbench) ;;
+  diag) BENCHES=(diag-stark diag-cypherbench) ;;
+  diag-smoke) BENCHES=(diag-smoke) ;;
+  rerank-val) BENCHES=(rerank-val) ;;
+  *) echo "--benchmark must be stark, cypherbench, all, stark-test01, cypherbench-test01, diag-stark, diag-cypherbench, diag, diag-smoke or rerank-val" >&2; usage 1 ;;
 esac
 
 PY=.venv/bin/python
@@ -74,6 +85,12 @@ for bench in "${BENCHES[@]}"; do
   case "$bench" in
     stark) CONFIG=configs/experiments/full_stark_prime_test.yaml; NAME=full_stark_prime_test ;;
     cypherbench) CONFIG=configs/experiments/full_cypherbench_test.yaml; NAME=full_cypherbench_test ;;
+    stark-test01) CONFIG=configs/experiments/full_stark_prime_test01_gpt41.yaml; NAME=full_stark_prime_test01 ;;
+    cypherbench-test01) CONFIG=configs/experiments/full_cypherbench_test01.yaml; NAME=full_cypherbench_test01 ;;
+    diag-stark) CONFIG=configs/experiments/diag_stark_test01.yaml; NAME=diag_stark_test01 ;;
+    diag-cypherbench) CONFIG=configs/experiments/diag_cypherbench_s50.yaml; NAME=diag_cypherbench_s50 ;;
+    diag-smoke) CONFIG=configs/experiments/diag_smoke_dev.yaml; NAME=diag_smoke_dev ;;
+    rerank-val) CONFIG=configs/experiments/rerank_fix_val100.yaml; NAME=rerank_fix_val100 ;;
   esac
   RUN_DIR="artifacts/runs/${NAME}_${TAG}"
   mkdir -p "$RUN_DIR"

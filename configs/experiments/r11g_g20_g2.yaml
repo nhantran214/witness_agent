@@ -1,0 +1,29 @@
+# Round 11 G1 + G2 (graph_evidence_candidates), docs/round11_notes.md §5: r11s0_g20_sx_def replayed on a copy of its LLM cache.
+# Code frozen in artifacts/ab_src/r11g. Chain: scripts/r11g.sh.
+experiment_name: r11g_g20_g2
+model_profile: gpt_oss_20b_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 47
+embedder_device: cuda
+workers: 4
+cache_mode: read_write
+cache_db_path: artifacts/cache/r11g_g20_g2.sqlite
+run_dir: artifacts/runs/r11g_g20_g2
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: stark_prime_train
+  benchmark: stark
+  dataset: prime
+  split: train
+  graph_profile: stark_prime
+  num_queries: 600
+  exclude_query_ids_path: configs/query_sets/stark_prime_train_sxh12_exclude.txt
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+graph_evidence_rerank: 5
+graph_evidence_candidates: true
+traj_exemplars_k: 3
+plan_semantic_soft: true
+plan_attr_schema_check: true

@@ -20,6 +20,7 @@ dependencies = [
     "httpx>=0.28",
     "tiktoken>=0.9",
     "pyyaml>=6.0",
+    "bm25s>=0.2",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +30,10 @@ dev = [
     "ruff>=0.11",
     "mypy>=1.15",
     "types-PyYAML>=6.0",
+]
+# Round 8b exemplar shape classifier (witness_rag.exemplars.shape; imported lazily).
+exemplars = [
+    "scikit-learn>=1.5",
 ]
 
 [tool.setuptools.packages.find]
@@ -68,5 +73,11 @@ module = [
     "sentence_transformers.*",
     "huggingface_hub",
     "huggingface_hub.*",
+    "bm25s",
+    "bm25s.*",
+    "sklearn",
+    "sklearn.*",
+    "joblib",
+    "joblib.*",
 ]
 ignore_missing_imports = true

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from tests.fixtures.budgets import legacy_budget
 from tests.unit.test_agent_orchestrator import (
     _COMPILE_FIRST_SCRIPT,
     _make_diamond_components,
@@ -17,7 +18,7 @@ from tests.unit.test_agent_orchestrator import (
     _RecordingAdapter,
 )
 from witness_rag.agent.answer_shaper import AnswerShaper, parse_shaping_choice
-from witness_rag.agent.orchestrator import AgentBudgetConfig, WitnessAgentOrchestrator
+from witness_rag.agent.orchestrator import WitnessAgentOrchestrator
 from witness_rag.contracts.trace import OutputMode, QueryRequest
 from witness_rag.llm.adapter import DeterministicMockLLMAdapter
 
@@ -96,7 +97,7 @@ def _shaping_orchestrator(script: list[Any]) -> WitnessAgentOrchestrator:
     return WitnessAgentOrchestrator(
         llm_adapter=rec, executor=executor, verifier=verifier,
         schema_registry=client.registry, db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=10, regime_a_compile_first=True,
+        budget=legacy_budget(max_steps=10, regime_a_compile_first=True,
                                  answer_shaping=True),
     )
 

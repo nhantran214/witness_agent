@@ -34,6 +34,7 @@ from witness_rag.compiler.ast_compiler import (
     CompiledQuery,
     PropertyFilter,
 )
+from witness_rag.compiler.sandbox import SandboxViolationError
 from witness_rag.contracts.clauses import (
     ClauseMode,
     ClausePlan,
@@ -43,6 +44,7 @@ from witness_rag.contracts.clauses import (
     OutputMode,
 )
 from witness_rag.contracts.trace import Phase1RegimeABindings
+from witness_rag.contracts.trace import RowDerivation as RowDerivation
 from witness_rag.contracts.witness import (
     AbsenceCertificate,
     AggregateResult,
@@ -66,17 +68,45 @@ from witness_rag.witness.minimality_audit import (
     audit_witness_minimality,
 )
 
+# Round 6 §10: the per-hop binding join below multiplies paths. A 6-hop chain through hub
+# nodes (movie test, 21/12) reached tens of millions of bindings and 37 GB RSS. Past
+# BINDING_PRUNE_AT bindings, a hop keeps at most `max_witness_nodes` paths per combination of
+# the variables read later (later hop sources, absence sources, returned / grouped / counted /
+# target variables): every distinct output row and group member keeps a real derivation path,
+# only duplicate paths to the same projection are dropped. MAX_BINDINGS is the hard stop
+# (`bindings_truncated`). Joins below BINDING_PRUNE_AT are unchanged.
+BINDING_PRUNE_AT = 100_000
+MAX_BINDINGS = 200_000
 
-class RowDerivation(BaseModel):
-    """Compact Ganepola-style why-provenance derivation for a single output row."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+class _BoundedJoin:
+    """The bindings of one hop, bounded past BINDING_PRUNE_AT (see the constants above).
 
-    row_index: int = Field(ge=0)
-    output_row: dict[str, Any] = Field(default_factory=dict)
-    node_element_ids: tuple[str, ...] = Field(default=())
-    edge_ids: tuple[str, ...] = Field(default=())
-    clause_ids: tuple[str, ...] = Field(default=())
+    `admit` is asked before a binding is copied, so a dropped path costs no memory. Below
+    BINDING_PRUNE_AT every path is admitted, as before.
+    """
+
+    def __init__(self, dst_var: str, later_vars: tuple[str, ...], per_key_max: int) -> None:
+        self.items: list[tuple[dict[str, str | None], list[str]]] = []
+        self.dst_var = dst_var
+        self.later_vars = later_vars
+        self.per_key_max = per_key_max
+        self.per_key: dict[tuple[str | None, ...], int] = defaultdict(int)
+        self.dropped = 0
+        self.truncated = False
+
+    def admit(self, var_map: Mapping[str, str | None], dst: str | None) -> bool:
+        key = tuple(dst if v == self.dst_var else var_map.get(v) for v in self.later_vars)
+        if len(self.items) >= BINDING_PRUNE_AT:
+            if self.per_key[key] >= self.per_key_max:
+                self.dropped += 1
+                return False
+            if len(self.items) >= MAX_BINDINGS:
+                self.dropped += 1
+                self.truncated = True
+                return False
+        self.per_key[key] += 1
+        return True
 
 
 class Phase1RegimeAPayload(BaseModel):
@@ -102,6 +132,9 @@ class Phase1RegimeAPayload(BaseModel):
     trace_node_ids: tuple[str, ...] = Field(default=())
     trace_edge_ids: tuple[str, ...] = Field(default=())
     max_witness_nodes: int = Field(default=50, ge=1)
+    # Round 6 §10: duplicate paths dropped by the bounded join, and whether its hard cap cut it.
+    binding_paths_dropped: int = 0
+    bindings_truncated: bool = False
 
     def to_trace_bindings(self) -> Phase1RegimeABindings:
         """Convert to canonical U1 `Phase1RegimeABindings` stored inside `RetrievalTrace`."""
@@ -130,6 +163,7 @@ class Phase1RegimeAPayload(BaseModel):
             clause_prop_map=dict(self.clause_prop_map),
             absence_certificates=self.absence_certificates,
             aggregate_result=agg_res,
+            row_derivations=self.derivations,
         )
 
     @classmethod
@@ -153,6 +187,7 @@ class Phase1RegimeAPayload(BaseModel):
             uses_distinct=bindings.distinct_semantics,
             exact_rows=exact_rows,
             columns=columns,
+            derivations=bindings.row_derivations,
             captured_nodes=bindings.captured_nodes,
             captured_edges=bindings.captured_edges,
             clause_node_map=dict(bindings.clause_node_map),
@@ -188,6 +223,51 @@ def _canonical_row_signature(row: Mapping[str, Any]) -> str:
     return json.dumps(dict(row), sort_keys=True, ensure_ascii=False, default=str)
 
 
+def select_distinct_row_derivations(payload: Phase1RegimeAPayload) -> tuple[RowDerivation, ...]:
+    """The single canonical minimal derivation kept per distinct output row (DISTINCT semantics).
+
+    Shared by the offline closure (which builds the witness from these derivations) and the
+    minimality audit (which checks each row's derivation on its own: rows that share nodes
+    legitimately form cycles in the union of their derivations). Returns () under bag
+    semantics or when no per-row derivations were recorded.
+    """
+    if not (payload.derivations and payload.uses_distinct):
+        return ()
+    nodes_by_eid = {n.element_id: n for n in payload.captured_nodes}
+    edges_by_eid = {e.edge_id: e for e in payload.captured_edges}
+
+    def _node_key(eid: str) -> tuple[str, str]:
+        node = nodes_by_eid.get(eid)
+        return _canonical_node_key(node) if node is not None else (eid, eid)
+
+    def _edge_key(eid: str) -> tuple[str, str, str, str]:
+        edge = edges_by_eid.get(eid)
+        return (
+            _canonical_edge_key(edge, nodes_by_eid) if edge is not None else (eid, "", eid, eid)
+        )
+
+    by_row: dict[str, list[RowDerivation]] = defaultdict(list)
+    for drv in payload.derivations:
+        by_row[_canonical_row_signature(drv.output_row)].append(drv)
+    return tuple(
+        min(
+            by_row[row_sig],
+            key=lambda d: (
+                len(d.edge_ids),
+                len(d.node_element_ids),
+                tuple(sorted(_edge_key(e) for e in d.edge_ids)),
+                tuple(sorted(_node_key(n) for n in d.node_element_ids)),
+            ),
+        )
+        for row_sig in sorted(by_row.keys())
+    )
+
+
+def row_derivation_edge_sets(payload: Phase1RegimeAPayload) -> tuple[frozenset[str], ...]:
+    """Edge sets of the per-row derivations kept in the witness (for the minimality audit)."""
+    return tuple(frozenset(d.edge_ids) for d in select_distinct_row_derivations(payload))
+
+
 def _extract_referenced_props_from_spec(
     spec: AggregatePlanSpec,
     clause_plan: ClausePlan,
@@ -217,6 +297,8 @@ def _extract_referenced_props_from_spec(
             props.append(rf.split(".", 1)[1])
     if spec.sort_by and "." in spec.sort_by:
         props.append(spec.sort_by.split(".", 1)[1])
+    if spec.compare is not None:
+        props.extend(("name", spec.compare.prop))
 
     unique_props = tuple(dict.fromkeys(p for p in props if p and p != domain_id_prop))
     if not unique_props:
@@ -254,6 +336,9 @@ class RegimeAPhase1Extractor:
         self.registry = registry
         self.compiler = compiler
         self.max_witness_nodes = max_witness_nodes
+        # Set by _extract_plan_bindings (Round 6 §10).
+        self.binding_paths_dropped = 0
+        self.bindings_truncated = False
 
     def _hydrate_nodes(
         self, element_ids: Sequence[str]
@@ -299,12 +384,20 @@ class RegimeAPhase1Extractor:
         list[AbsenceCertificate],
     ]:
         """Extract why-provenance bindings and non-monotonic certificates via read-only ops."""
+        if spec.compare is not None:
+            # The compiled comparison reads the two named nodes only; whatever else the model
+            # put in the plan did not run (and may not even name real relation types).
+            spec = spec.model_copy(update={"hops": (), "absence_constraints": ()})
         did_prop = self.registry.domain_id_property
         nodes_map: dict[str, WitnessNode] = {}
         edges_map: dict[str, WitnessEdge] = {}
 
-        # 1. Seed root bindings.
-        root_filters: list[PropertyFilter] = list(spec.root_filters)
+        # 1. Seed root bindings (a comparison binds exactly its two named nodes).
+        root_filters: list[PropertyFilter] = (
+            [PropertyFilter(prop="name", op="IN", value=list(spec.compare.names))]
+            if spec.compare is not None
+            else list(spec.root_filters)
+        )
         if spec.root_entity_ref is not None:
             root_filters.append(
                 PropertyFilter(
@@ -314,7 +407,7 @@ class RegimeAPhase1Extractor:
                 )
             )
         root_eids: list[str] = []
-        if spec.root_element_ids and spec.root_entity_ref is None:
+        if spec.root_element_ids and spec.root_entity_ref is None and spec.compare is None:
             hydrated_roots = self._hydrate_nodes(spec.root_element_ids)
             nodes_map.update(hydrated_roots)
             root_eids = list(hydrated_roots.keys())
@@ -334,9 +427,15 @@ class RegimeAPhase1Extractor:
         var_labels: dict[str, str] = {
             spec.root_var: self.registry.resolve_label(spec.root_label)
         }
+        self.binding_paths_dropped = 0
+        self.bindings_truncated = False
+        final_vars = {
+            f.split(".", 1)[0] for f in (*spec.return_fields, *spec.group_by)
+        } | {v for v in (spec.target_var, spec.agg_var) if v}
+        final_vars |= {a.src_var for a in spec.absence_constraints}
 
         # 2. Step through each hop via compile_typed_expand to capture exact edge_ids.
-        for hop in spec.hops:
+        for hop_idx, hop in enumerate(spec.hops):
             norm_rel = self.registry.resolve_rel(hop.rel_type)
             src_lbl = hop.src_label or var_labels.get(hop.src_var)
             dst_lbl = (
@@ -394,11 +493,15 @@ class RegimeAPhase1Extractor:
                                 rel_type=norm_rel,
                             )
 
-            next_bindings: list[tuple[dict[str, str | None], list[str]]] = []
+            later_vars = tuple(
+                sorted(final_vars | {h.src_var for h in spec.hops[hop_idx + 1:]})
+            )
+            join = _BoundedJoin(hop.dst_var, later_vars, self.max_witness_nodes)
+            next_bindings = join.items
             for var_map, eids in bindings:
                 sval = var_map.get(hop.src_var)
                 if sval is None:
-                    if hop.optional:
+                    if hop.optional and join.admit(var_map, None):
                         nm = dict(var_map)
                         nm[hop.dst_var] = None
                         next_bindings.append((nm, list(eids)))
@@ -406,16 +509,20 @@ class RegimeAPhase1Extractor:
                 stepped = by_src.get(sval, [])
                 if stepped:
                     for teid, edge_id in stepped:
+                        if not join.admit(var_map, teid):
+                            continue
                         nm = dict(var_map)
                         nm[hop.dst_var] = teid
                         ne = list(eids)
                         if edge_id is not None:
                             ne.append(edge_id)
                         next_bindings.append((nm, ne))
-                elif hop.optional:
+                elif hop.optional and join.admit(var_map, None):
                     nm = dict(var_map)
                     nm[hop.dst_var] = None
                     next_bindings.append((nm, list(eids)))
+            self.binding_paths_dropped += join.dropped
+            self.bindings_truncated = self.bindings_truncated or join.truncated
             bindings = next_bindings
 
         # 3. Apply absence_constraints and collect AbsenceCertificates.
@@ -517,7 +624,19 @@ class RegimeAPhase1Extractor:
         )
 
         # 5. Build derivations / GroupWitnesses / OptimalityCertificates.
-        if spec.agg_fn is None:
+        if spec.compare is not None:
+            # The one answer row derives from both compared nodes (their compared property).
+            if exact_rows and nodes_map:
+                derivations.append(
+                    RowDerivation(
+                        row_index=0,
+                        output_row=dict(exact_rows[0]),
+                        node_element_ids=tuple(sorted(nodes_map)),
+                        edge_ids=(),
+                        clause_ids=spec.bound_clause_ids,
+                    )
+                )
+        elif spec.agg_fn is None:
             for idx, (var_map, eids) in enumerate(bindings):
                 row_dict: dict[str, Any] = {}
                 if spec.return_fields:
@@ -636,9 +755,17 @@ class RegimeAPhase1Extractor:
             if spec.limit is not None and len(exact_rows) < 2:
                 unlimited_spec = spec.model_copy(update={"limit": None})
                 unlim_compiled = self.compiler.compile_aggregate_project(unlimited_spec)
-                unlim_res = self.client.execute_compiled(unlim_compiled)
-                if unlim_res.rows:
-                    full_rows_for_opt = unlim_res.rows
+                try:
+                    unlim_rows = self.client.execute_compiled(unlim_compiled).rows
+                except SandboxViolationError as exc:
+                    # Round 6 §10: without its LIMIT a hub-crossing query can exceed Neo4j's
+                    # time or memory budget (the answer query itself finished); the
+                    # certificate then compares the rows that query returned.
+                    if exc.layer != "RUNTIME_LIMIT":
+                        raise
+                    unlim_rows = []
+                if unlim_rows:
+                    full_rows_for_opt = unlim_rows
 
             winner_val = full_rows_for_opt[0].get(sort_col)
             runner_up_val = (
@@ -704,6 +831,8 @@ class RegimeAPhase1Extractor:
         extra_trace_edges: Sequence[WitnessEdge] = (),
     ) -> Phase1RegimeAPayload:
         """Execute Phase 1 against read-only client (reusing cached_rows when available)."""
+        self.binding_paths_dropped = 0
+        self.bindings_truncated = False
         if cached_rows is not None:
             exact_rows = tuple(dict(r) for r in cached_rows)
         else:
@@ -795,6 +924,8 @@ class RegimeAPhase1Extractor:
             trace_node_ids=tuple(dict.fromkeys(trace_node_ids)),
             trace_edge_ids=tuple(e.edge_id for e in sorted_edges),
             max_witness_nodes=self.max_witness_nodes,
+            binding_paths_dropped=self.binding_paths_dropped,
+            bindings_truncated=self.bindings_truncated,
         )
 
 
@@ -919,20 +1050,7 @@ def close_regime_a_offline(
 
     if payload.derivations:
         if payload.uses_distinct:
-            by_row: dict[str, list[RowDerivation]] = defaultdict(list)
-            for drv in payload.derivations:
-                by_row[_canonical_row_signature(drv.output_row)].append(drv)
-            for row_sig in sorted(by_row.keys()):
-                candidates_for_row = by_row[row_sig]
-                best = min(
-                    candidates_for_row,
-                    key=lambda d: (
-                        len(d.edge_ids),
-                        len(d.node_element_ids),
-                        tuple(sorted(_edge_sort_key(e) for e in d.edge_ids)),
-                        tuple(sorted(_node_sort_key(n) for n in d.node_element_ids)),
-                    ),
-                )
+            for best in select_distinct_row_derivations(payload):
                 selected_node_ids.update(best.node_element_ids)
                 selected_edge_ids.update(best.edge_ids)
         else:
@@ -1113,6 +1231,7 @@ def close_regime_a_offline(
         max_witness_nodes=eff_max_nodes,
         identity_props=identity_props,
         allow_multiple_derivations=(not payload.uses_distinct or bool(norm_gws)),
+        row_derivation_edge_sets=row_derivation_edge_sets(payload),
     )
 
     eff_status = completion_status

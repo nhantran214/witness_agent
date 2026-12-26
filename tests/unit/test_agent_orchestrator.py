@@ -14,9 +14,11 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from tests.fixtures.budgets import legacy_budget
 from tests.fixtures.in_memory_client import InMemoryMicroGraphClient
 from tests.fixtures.micro_lpg import build_diamond_symmetric_fixture
-from witness_rag.agent.orchestrator import AgentBudgetConfig, WitnessAgentOrchestrator
+from witness_rag.agent import orchestrator as orchestrator_module
+from witness_rag.agent.orchestrator import WitnessAgentOrchestrator
 from witness_rag.cache.sqlite_cache import CacheKey, DeterministicSQLiteCache
 from witness_rag.compiler.sandbox import SandboxViolationError
 from witness_rag.contracts.clauses import (
@@ -28,6 +30,7 @@ from witness_rag.contracts.clauses import (
     OutputMode,
     QueryRequest,
 )
+from witness_rag.contracts.proof import EvidenceLevel
 from witness_rag.contracts.witness import CompletionStatus
 from witness_rag.llm.adapter import (
     CachedListwiseRerankerBackend,
@@ -152,7 +155,7 @@ def test_models_yaml_loads_dual_tier_without_hardcoded_secrets() -> None:
 
     qwen = cfg.get_profile("qwen3_14b_awq")
     assert qwen.tier == "local_vllm"
-    assert qwen.base_url == "http://127.0.0.1:8000/v1"
+    assert qwen.base_url == "http://127.0.0.1:8010/v1"
     assert qwen.api_key_env == "VLLM_API_KEY"
     assert qwen.enable_prefix_caching is True
     assert qwen.guided_decoding_backend == "xgrammar"
@@ -303,7 +306,7 @@ def test_orchestrator_happy_path_verified_complete_and_minimal() -> None:
         verifier=verifier,
         schema_registry=client.registry,
         db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=10),
+        budget=legacy_budget(max_steps=10),
     )
     req = QueryRequest(
         query_id="q_happy",
@@ -393,6 +396,7 @@ def test_ae4_premature_submit_rejected_then_repaired_and_verified() -> None:
         verifier=verifier,
         schema_registry=client.registry,
         db_snapshot_id=snapshot_id,
+        budget=legacy_budget(),
     )
     req = QueryRequest(
         query_id="q_repair",
@@ -486,6 +490,7 @@ def test_ae4_inline_plan_revision_costs_zero_extra_steps() -> None:
         verifier=verifier,
         schema_registry=client.registry,
         db_snapshot_id=snapshot_id,
+        budget=legacy_budget(),
     )
     req = QueryRequest(
         query_id="q_plan_rev",
@@ -607,6 +612,7 @@ def test_ae4_plan_revision_hard_to_soft_downgrade_rejected() -> None:
         verifier=verifier,
         schema_registry=client.registry,
         db_snapshot_id=snapshot_id,
+        budget=legacy_budget(),
     )
     req = QueryRequest(
         query_id="q_downgrade",
@@ -673,7 +679,7 @@ def test_ae4_budget_exhaustion_invokes_fallback_with_unverified_clauses() -> Non
         verifier=verifier,
         schema_registry=client.registry,
         db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=2),
+        budget=legacy_budget(max_steps=2),
     )
     req = QueryRequest(
         query_id="q_exhaust",
@@ -716,7 +722,7 @@ def test_ae4_three_consecutive_malformed_json_terminates_with_parse_failure() ->
         verifier=verifier,
         schema_registry=client.registry,
         db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=6, max_parse_retries=2),
+        budget=legacy_budget(max_steps=6, max_parse_retries=2),
     )
     req = QueryRequest(
         query_id="q_parse_fail",
@@ -757,8 +763,9 @@ class _AlwaysTimeoutNeo4jClient:
         params: Mapping[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        retry: bool = True,
     ) -> Any:
-        _ = (cypher, params, timeout_s)
+        _ = (cypher, params, timeout_s, retry)
         return self._raise_timeout()
 
     def hydrate_nodes_by_element_ids(
@@ -801,7 +808,7 @@ def test_ae4_all_timeout_neo4j_terminates_cleanly_with_timeout_fallback() -> Non
         verifier=verifier,
         schema_registry=base_client.registry,
         db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=2),
+        budget=legacy_budget(max_steps=2),
     )
     req = QueryRequest(
         query_id="q_timeout",
@@ -879,7 +886,7 @@ def test_tier2_cached_listwise_reranker_accounts_tokens_and_records_verdict() ->
         verifier=verifier,
         schema_registry=client.registry,
         db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=6, witness_rerank_mode="llm_listwise"),
+        budget=legacy_budget(max_steps=6, witness_rerank_mode="llm_listwise"),
         tier2_reranker=tier2,
     )
     req = QueryRequest(
@@ -1088,7 +1095,7 @@ def test_context_window_elides_oldest_observations_but_keeps_task_and_latest_sta
     probe = WitnessAgentOrchestrator(
         llm_adapter=rec, executor=executor, verifier=verifier,
         schema_registry=client.registry, db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=10),
+        budget=legacy_budget(max_steps=10),
     )
     req = QueryRequest(query_id="q_ctx", query="Which award did projects led by Alice win?",
                        output_mode=OutputMode.RANKED_ENTITIES)
@@ -1115,7 +1122,7 @@ def test_context_window_elides_oldest_observations_but_keeps_task_and_latest_sta
     orch = WitnessAgentOrchestrator(
         llm_adapter=rec2, executor=executor, verifier=verifier,
         schema_registry=client.registry, db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=10, max_prompt_tokens=budget),
+        budget=legacy_budget(max_steps=10, max_prompt_tokens=budget),
         token_counter=counter,
     )
     res = orch.run(req, clause_plan=_make_two_clause_plan())
@@ -1137,7 +1144,7 @@ def test_context_window_too_small_falls_back_instead_of_overflowing() -> None:
     orch = WitnessAgentOrchestrator(
         llm_adapter=rec, executor=executor, verifier=verifier,
         schema_registry=client.registry, db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=10, max_prompt_tokens=50), token_counter=len,
+        budget=legacy_budget(max_steps=10, max_prompt_tokens=50), token_counter=len,
     )
     req = QueryRequest(query_id="q_tiny", query="Alice?", output_mode=OutputMode.RANKED_ENTITIES)
     res = orch.run(req, clause_plan=_make_two_clause_plan())
@@ -1178,7 +1185,7 @@ def _planned_orchestrator(script: list[Any]) -> tuple[WitnessAgentOrchestrator, 
     orch = WitnessAgentOrchestrator(
         llm_adapter=rec, executor=executor, verifier=verifier,
         schema_registry=client.registry, db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=10, clause_planning="llm"),
+        budget=legacy_budget(max_steps=10, clause_planning="llm"),
     )
     return orch, rec
 
@@ -1282,7 +1289,7 @@ def test_redundant_or_invalid_plan_revision_never_blocks_the_operator() -> None:
     orch = WitnessAgentOrchestrator(
         llm_adapter=DeterministicMockLLMAdapter(script=script, model_id="mock-redeclare"),
         executor=executor, verifier=verifier, schema_registry=client.registry,
-        db_snapshot_id=snapshot_id, budget=AgentBudgetConfig(max_steps=10),
+        db_snapshot_id=snapshot_id, budget=legacy_budget(max_steps=10),
     )
     res = orch.run(
         QueryRequest(query_id="q_re", query="Which award did projects led by Alice win?",
@@ -1393,7 +1400,7 @@ def test_exact_table_pool_submission_projects_requested_answer_fields() -> None:
     orch = WitnessAgentOrchestrator(
         llm_adapter=DeterministicMockLLMAdapter(script=script, model_id="mock-proj"),
         executor=executor, verifier=verifier, schema_registry=client.registry,
-        db_snapshot_id=snapshot_id, budget=AgentBudgetConfig(max_steps=10),
+        db_snapshot_id=snapshot_id, budget=legacy_budget(max_steps=10),
     )
     res = orch.run(
         QueryRequest(query_id="q_proj", query="Names of projects led by Alice?",
@@ -1557,7 +1564,7 @@ def _compile_first_orchestrator(
     orch = WitnessAgentOrchestrator(
         llm_adapter=rec, executor=executor, verifier=verifier,
         schema_registry=client.registry, db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=10, regime_a_compile_first=True),
+        budget=legacy_budget(max_steps=10, regime_a_compile_first=True),
     )
     return orch, rec
 
@@ -1607,6 +1614,41 @@ def test_compile_first_does_not_apply_to_ranked_entities() -> None:
     orch.run(_REQ_PLAN, clause_plan=_make_two_clause_plan())
     assert all(kw.get("tool_choice") is None for kw in rec.kwargs)
     assert "COMPILE-FIRST" not in rec.calls[0][1]["content"]
+
+
+@pytest.mark.parametrize("builder", ["build_answer_proof", "match_question"])
+def test_a_failing_witness_label_never_costs_a_table_answer(
+    builder: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orch, _ = _compile_first_orchestrator(list(_COMPILE_FIRST_SCRIPT))
+    expected = orch.run(_REQ_TABLE, clause_plan=_make_two_clause_plan()).artifact
+    assert expected.evidence_level == EvidenceLevel.PROVEN
+    assert expected.question_match is not None
+
+    def broken(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(orchestrator_module, builder, broken)
+    orch, _ = _compile_first_orchestrator(list(_COMPILE_FIRST_SCRIPT))
+    res = orch.run(_REQ_TABLE, clause_plan=_make_two_clause_plan())
+    assert res.artifact.completion_status == CompletionStatus.VERIFIED_COMPLETE
+    assert res.artifact.clause_proofs == expected.clause_proofs
+    assert res.artifact.question_match is None
+    assert any("WITNESS_LABEL_ERROR: RuntimeError" in e for e in res.trace.error_diagnostics)
+
+
+def test_a_failing_witness_label_never_costs_a_ranked_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(orchestrator_module, "build_answer_cover", broken)
+    orch, _ = _compile_first_orchestrator(list(_HAPPY_TOOL_SCRIPT))
+    res = orch.run(_REQ_PLAN, clause_plan=_make_two_clause_plan())
+    assert res.artifact.ranked_candidates
+    assert res.artifact.answer_cover is None
+    assert any("WITNESS_LABEL_ERROR: RuntimeError" in e for e in res.trace.error_diagnostics)
 
 
 def test_compile_first_ignores_hallucinated_source_handle() -> None:

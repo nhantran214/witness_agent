@@ -27,6 +27,7 @@ from witness_rag.contracts.trace import (
 from witness_rag.contracts.witness import (
     ClauseProofs,
     CompletionStatus,
+    RankedCandidate,
     WitnessArtifact,
     WitnessEdge,
     WitnessNode,
@@ -40,13 +41,14 @@ from witness_rag.witness.regime_a import (
     Phase1RegimeAPayload,
     RowDerivation,
     close_regime_a_offline,
+    row_derivation_edge_sets,
 )
 from witness_rag.witness.regime_b import (
     Phase1RegimeBPayload,
     close_regime_b_offline_with_audit,
 )
 from witness_rag.witness.verifier import RegimeName
-from witness_rag.witness.witness_rank import ListwiseRerankerBackend
+from witness_rag.witness.witness_rank import ListwiseRerankerBackend, WitnessRankConfig
 
 _REGIME_B_OP_PRIORITY: dict[OperatorName, int] = {
     OperatorName.SCORE_SEMANTIC: 6,
@@ -485,6 +487,11 @@ class FallbackWitnessSelector:
         question_scorer: Callable[[Sequence[DomainId]], Mapping[DomainId, float]] | None = None,
         tier2_describe: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
         pool_override: CandidatePool | None = None,
+        rank_config: WitnessRankConfig | None = None,
+        closure_top_k: int = 25,
+        post_rank: (
+            Callable[[tuple[RankedCandidate, ...]], tuple[RankedCandidate, ...]] | None
+        ) = None,
     ) -> FallbackCloseResult:
         """Select best available handle, run offline Phase 2 closure, and emit valid artifact.
 
@@ -510,11 +517,12 @@ class FallbackWitnessSelector:
             or best_pool is not None
             or bool(workspace.witness_ledger.absence_certificates)
         )
-        if not has_any_evidence and eff_status == CompletionStatus.PARTIAL_BUDGET_EXHAUSTED:
+        partial = (CompletionStatus.PARTIAL_BUDGET_EXHAUSTED, CompletionStatus.PARTIAL_RELAXED)
+        if not has_any_evidence and eff_status in partial:
             eff_status = CompletionStatus.EMPTY_FAILED
 
-        # Enforce WitnessArtifact invariant: PARTIAL_BUDGET_EXHAUSTED needs >=1 unverified clause.
-        if eff_status == CompletionStatus.PARTIAL_BUDGET_EXHAUSTED and not unverified:
+        # Enforce WitnessArtifact invariant: PARTIAL_* statuses need >=1 unverified clause.
+        if eff_status in partial and not unverified:
             hard_ids = tuple(c.clause_id for c in clause_plan.hard_clauses())
             unverified = hard_ids if hard_ids else ("submission_unverified",)
 
@@ -555,6 +563,7 @@ class FallbackWitnessSelector:
                 allow_multiple_derivations=(
                     not phase1_a.uses_distinct or bool(phase1_a.group_witnesses)
                 ),
+                row_derivation_edge_sets=row_derivation_edge_sets(phase1_a),
             )
             return FallbackCloseResult(
                 artifact=final_artifact,
@@ -587,6 +596,9 @@ class FallbackWitnessSelector:
             tier2_backend=tier2_backend,
             completion_status=CompletionStatus.EMPTY_VERIFIED,
             tier2_describe=tier2_describe,
+            rank_config=rank_config,
+            top_k=closure_top_k,
+            post_rank=post_rank,
         )
         final_artifact = _with_status_and_unverified(
             base_artifact,

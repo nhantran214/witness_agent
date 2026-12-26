@@ -530,6 +530,13 @@ def test_vector_manifest_verification_and_online_cpu_enforcement(tmp_path: Path)
             qwen_manifest,
             embedder=Qwen3Embedder(device="cuda"),
         )
+    # An explicit opt-in (e.g. a 48 GB card) lifts the CPU-only rule; the identity checks stay.
+    verify_vector_store_manifest(
+        _FakeQwenStore(),
+        qwen_manifest,
+        embedder=Qwen3Embedder(device="cuda"),
+        allow_gpu_embedder=True,
+    )
     store.close()
 
 
@@ -576,12 +583,24 @@ def test_readonly_client_reverse_probe_and_sandbox_enforcement() -> None:
         def run(self, cypher: str, _params: Mapping[str, Any]) -> Any:
             executed.append(cypher)
 
+            class _Rec:
+                def __init__(self, row: dict[str, Any]) -> None:
+                    self.row = row
+
+                def data(self) -> dict[str, Any]:
+                    return self.row
+
             class _Res:
                 def data(self) -> list[dict[str, Any]]:
                     # Forward arrow returns 0 rows; reverse arrow returns the match!
                     if "<-[r:`MENTORS`]-" in cypher:
                         return [{"element_id": "4:p:1", "domain_id": "p1", "labels": ["Person"]}]
+                    if "ManyRows" in cypher:
+                        return [{"i": i} for i in range(7)]
                     return []
+
+                def __iter__(self) -> Any:  # the driver's Result streams records
+                    return iter([_Rec(r) for r in self.data()])
 
             return _Res()
 
@@ -622,6 +641,13 @@ def test_readonly_client_reverse_probe_and_sandbox_enforcement() -> None:
     assert len(res.rows) == 1
     assert res.rows[0]["domain_id"] == "p1"
     assert len(executed) == 2
+
+    # Round 6 §9: a read materializes at most max_result_rows rows and says it was cut.
+    client.max_result_rows = 5
+    capped = client.execute_read_safe("MATCH (n:ManyRows) RETURN n.i AS i")
+    assert [r["i"] for r in capped.rows] == [0, 1, 2, 3, 4] and capped.row_cap_hit
+    client.max_result_rows = 7
+    assert not client.execute_read_safe("MATCH (n:ManyRows) RETURN n.i AS i").row_cap_hit
 
     # Sandbox still blocks direct write attempts on execute_read_safe.
     with pytest.raises(SandboxViolationError) as exc_info:

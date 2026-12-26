@@ -28,14 +28,58 @@ question_rank_scoring: true
 relaxed_empty_ranking: true
 witness_rerank_mode: llm_listwise
 answer_type_guard: true
+# Round-2 final witness-agent configuration, 17/12/2026 (docs/plans/2026-12-17-quality-latency-round2-plan.md):
+# every flag below won or tied its val/dev A/B. Each is regime-gated inside the agent (Regime A tables /
+# Regime B ranking), so one set serves both benchmarks. embedder_device also moves the shared query
+# embedder (used by vss-style baselines) to the GPU.
+prefetch_answer_type: true
+inline_spot_check: true
+embedder_device: cuda
+json_repair: true
+clean_history: true
+terse_submit: true
+anchor_completion: true
+anchor_completion_max: 40
+closure_top_k: 40
+tier2_top_m: 40
+tier2_clause_evidence: true
+close_after_rejection: true
+stall_stop_after: 2
+auto_submit: true
+drop_sort_key: true
+answer_shape_checks: true
+# Round 3 (2026-12-19, docs/round3_analysis.md §10-13): Regime A one row per distinct node;
+# Regime B auto-submit of verifier-accepted answer pools.
+distinct_by_node: true
+auto_submit_b: true
+pre_ground_anchors: true
+# Round 4 (2026-12-20, docs/round4_notes.md §5-6): Regime A schema-driven AST repairs and
+# superlative arg-max. Regime B schema path hints: off (no gain on the round-4 test run).
+ast_repair_v2: true
+superlative_one: true
+schema_path_hints: false
+# Round 6 (2026-12-21, docs/round6_notes.md §2-5): more Regime A AST repairs (null comparisons, copied
+# root names, scalar UNWIND, year intervals, unrequested limits, counting/grouping the named entity).
+ast_repair_v3: true
+# Round 6c (2026-12-21, docs/round6_notes.md §7.3, §8.1): 'names of' / 'youngest'-'oldest' AST repairs
+# (Regime A); Tier-2 sees 40 candidates in an 8192-token prompt (Regime B; still one call).
+ast_repair_v4: true
+tier2_max_prompt_tokens: 8192
+# Round 9 (2026-12-23, docs/round9_notes.md): STaRK trajectory exemplars from train (bank
+# artifacts/stark_exemplars) in the first Regime B user turn; CB splits always run without them.
+traj_exemplars_k: 3
 cache_mode: read_write
-cache_db_path: artifacts/cache/phase_a.sqlite
+# Round 9 test run used a copy of the round-7 test cache (artifacts/cache/full_r9tx_stark.sqlite).
+# Earlier rounds: full_r2_*, full_r3_*, full_r4_*, full_r6_*, full_r7_* (each a copy of the previous round's cache).
+# Round 10 test run: full_r10p12_stark, a copy of the round-9 one. Round 11: full_r11_stark, a copy of that.
+cache_db_path: artifacts/cache/full_r11_stark.sqlite
 run_dir: artifacts/runs/full_stark_prime_test
 vllm_bin: .venv-vllm/bin/vllm
 workers: 2
 reranker_top_k: 20
 splits:
-# Every method except the LLM reranker on all 2,801 test questions.
+# Every method except the LLM reranker on all 2,801 test questions. bm25 / vss / hybrid_rag and
+# the reranker's first stage retrieve over the STaRK-paper documents (stark_protocol_index).
 - name: stark_prime_test
   benchmark: stark
   dataset: prime
@@ -43,6 +87,7 @@ splits:
   graph_profile: stark_prime
   qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
   artifacts_dir: artifacts/stark_prime
+  stark_protocol_index: artifacts/stark_prime/stark_protocol
   methods: [witness_agent, bm25, vss, hybrid_rag, ark_style_agent, freeform_cypher]
 # STaRK paper protocol: LLM rerankers are evaluated on the official 10% subset (test-0.1,
 # 280 questions, all inside `test`). Same split name, so it is paired on those 280 queries.
@@ -53,4 +98,13 @@ splits:
   graph_profile: stark_prime
   qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
   artifacts_dir: artifacts/stark_prime
+  stark_protocol_index: artifacts/stark_prime/stark_protocol
   methods: [vss_llm_reranker]
+# Round 10 (2026-12-24, docs/round10_notes.md §4-7): the HARD/SOFT boundary of the LLM clause plan follows
+# the schema (Regime B only): SEMANTIC_TEXT is always SOFT; ATTRIBUTE_PREDICATE needs a filterable property.
+plan_semantic_soft: true
+plan_attr_schema_check: true
+# Round 11 (2026-12-24, docs/round11_notes.md §5): after the LLM ranking, graph evidence re-sorts the first 5
+# candidates (G1) and may promote one node linked to more of the question's names (G2). No LLM call.
+graph_evidence_rerank: 5
+graph_evidence_candidates: true

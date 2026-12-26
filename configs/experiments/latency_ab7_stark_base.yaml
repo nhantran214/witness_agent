@@ -1,0 +1,80 @@
+# Latency group 5 A/B on val only (docs/latency_group5.md), arm base: group 1 + json_repair + clean_history.
+# Same STaRK val queries as the earlier latency A/Bs. Fresh LLM cache per arm.
+# Run: scripts/latency_ab7.sh
+experiment_name: latency_ab7_stark_base
+model_profile: qwen3_14b_awq_ab_ngram_k3
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+n_trajectories: 1
+max_steps: 10
+max_verifier_rejections: 2
+max_plan_revisions: 2
+max_parse_retries: 2
+max_nodes_touched: 5000
+max_total_tokens: 160000
+clause_planning: llm
+regime_a_compile_first: true
+mention_grounding: true
+answer_shaping: true
+question_rank_scoring: true
+relaxed_empty_ranking: true
+witness_rerank_mode: llm_listwise
+answer_type_guard: true
+prefetch_answer_type: true
+inline_spot_check: true
+embedder_device: cuda
+cache_mode: read_write
+cache_db_path: artifacts/cache/latency_ab7_stark_base.sqlite
+run_dir: artifacts/runs/latency_ab7_stark_base
+vllm_bin: .venv-vllm/bin/vllm
+workers: 2
+# Pinned 2026-12-20: round-4 flags became the default; this experiment ran without them.
+ast_repair_v2: false
+superlative_one: false
+schema_path_hints: false
+
+splits:
+- name: stark_prime_val
+  benchmark: stark
+  dataset: prime
+  split: val
+  graph_profile: stark_prime
+  num_queries: 300
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+  exclude_query_ids_path: configs/query_sets/stark_prime_val_tuned.txt
+json_repair: true
+clean_history: true
+
+# Pinned 2026-12-18: the code defaults became the round-2 final configuration
+# (docs/plans/2026-12-17-quality-latency-round2-plan.md); these are the defaults this
+# experiment ran with.
+terse_submit: false
+pre_ground_anchors: false
+anchor_completion_max: 25
+closure_top_k: 25
+tier2_clause_evidence: false
+auto_submit: false
+stall_stop_after: 0
+close_after_rejection: false
+drop_sort_key: false
+answer_shape_checks: false
+
+# Pinned 2026-12-19: auto_submit_b became the default; this experiment ran without it.
+auto_submit_b: false
+
+# Pinned 2026-12-21: ast_repair_v3 became the default; this experiment ran without it.
+ast_repair_v3: false
+# Pinned 2026-12-21: ast_repair_v4, tier2_top_m 40 and tier2_max_prompt_tokens 8192 became the defaults; this experiment ran without them.
+ast_repair_v4: false
+tier2_top_m: 25
+tier2_max_prompt_tokens: 4000
+# Pinned 2026-12-23: traj_exemplars_k 3 became the STaRK default; this experiment ran without it.
+traj_exemplars_k: 0
+# Pinned 2026-12-24: the round-10 plan flags became the default; this experiment ran without.
+plan_semantic_soft: false
+plan_attr_schema_check: false
+graph_evidence_rerank: 0
+graph_evidence_candidates: false

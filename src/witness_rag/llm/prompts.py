@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 from witness_rag.contracts.clauses import (
     ClausePlan,
@@ -29,11 +29,21 @@ UNTRUSTED_DATA_SECURITY_INSTRUCTION: str = (
 )
 
 
+MULTI_TOOL_CALL_RULE: tuple[str, ...] = (
+    "7. Independent operator calls can go in ONE reply as several tool calls (for example one "
+    "ANCHOR_SEARCH per named entity, or one TYPED_EXPAND per anchor pool); they run in order "
+    "and the whole reply costs one step. Handles are numbered in call order. Issue "
+    "SUBMIT_WITNESS alone, after you have seen the results it depends on.",
+)
+
+
 def build_static_system_prompt(
     schema_registry: SchemaSymbolRegistry,
     operator_registry: OperatorRegistry,
     *,
     domain_notes: str = "",
+    multi_tool_calls: bool = False,
+    omit_args: Mapping[OperatorName, Collection[str]] | None = None,
 ) -> str:
     """Build a 100% static, byte-for-byte deterministic system prompt for vLLM prefix caching.
 
@@ -44,7 +54,8 @@ def build_static_system_prompt(
     op_lines: list[str] = []
     for op in enabled_ops:
         model_cls = OPERATOR_INPUT_MODELS[op]
-        field_names = ", ".join(model_cls.model_fields.keys())
+        hidden = (omit_args or {}).get(op, ())
+        field_names = ", ".join(k for k in model_cls.model_fields if k not in hidden)
         op_lines.append(f"  - {op.value}: {OPERATOR_DESCRIPTIONS[op]} Args: [{field_names}]")
 
     sections: list[str] = [
@@ -58,12 +69,22 @@ def build_static_system_prompt(
         "3. Never pass `output_mode` to SUBMIT_WITNESS; output_mode is caller-locked (R8).",
         "4. The ACTIVE CLAUSE PLAN is already in effect: do not restate it. Attach "
         "`plan_revision` (0 extra steps) only when a clause must be added or changed; "
-        "downgrading any HARD clause to SOFT is forbidden and will be ignored.",
+        "downgrading any HARD clause to SOFT is forbidden and will be ignored."
+        + (
+            " SUBMIT_WITNESS takes only its listed args: no plan_revision, no explanation."
+            if omit_args and OperatorName.SUBMIT_WITNESS in omit_args
+            else ""
+        ),
         "5. If SUBMIT_WITNESS is rejected or triggers a 1-Row Witness Spot-Check, inspect the "
         "verifier feedback carefully and either repair the query or re-submit with the exact "
         "`spot_check_ack_hash`.",
-        "6. Avoid repeating identical operator calls; respect hub-explosion warnings by using "
-        "PATTERN_INTERSECT from selective anchors or adding filters.",
+        "6. Avoid repeating identical operator calls; respect hub-explosion warnings by "
+        + (
+            "using PATTERN_INTERSECT from selective anchors or adding filters."
+            if OperatorName.PATTERN_INTERSECT in enabled_ops
+            else "adding filters."
+        ),
+        *(MULTI_TOOL_CALL_RULE if multi_tool_calls else ()),
         "",
         UNTRUSTED_DATA_SECURITY_INSTRUCTION,
         "",
@@ -138,6 +159,11 @@ COMPILE_FIRST_GUIDANCE: tuple[str, ...] = (
     "question asks per item ('for each', 'how many ... each'); otherwise return one overall "
     "value. 'Which X has the lowest/highest P': no agg_fn, sort_by 'x.P' + sort_dir + "
     "limit 1. No limit unless the question asks for top-N or a single extreme item.",
+    "- Comparing two named X on one property: root_label X and compare {names: [A, B] in the "
+    "question's order, prop: 'P', op}; no hops, no agg_fn. op: 'which has more/longer/higher "
+    "P, A or B' -> GREATER (returns the name); 'which has less/shorter/fewer' -> LESS; "
+    "'how many more P in A than B' or 'difference in P' -> DIFFERENCE (a number); 'do A and B "
+    "have the same P' -> EQUAL (true/false).",
     "- clause_ids: every clause the query encodes.",
     "Then SUBMIT_WITNESS with target_handle = the returned table handle (s_N). If it errors or "
     "returns 0 rows, check names with ANCHOR_SEARCH/SAMPLE_VALUES and fix that one call.",
@@ -151,8 +177,13 @@ def build_user_query_prompt(
     state_digest: StateDigest | None = None,
     compile_first: bool = False,
     grounded_mentions: Sequence[LinkedMention] = (),
+    extra_lines: Sequence[str] = (),
+    exemplar_lines: Sequence[str] = (),
+    trajectory_lines: Sequence[str] = (),
 ) -> str:
-    """Build per-query user-turn prompt keeping all dynamic state out of the system prefix."""
+    """Build per-query user-turn prompt keeping all dynamic state out of the system prefix.
+
+    `exemplar_lines` (round 8, compile-first only) follow the compile-first guidance."""
     lines: list[str] = [
         f"Query ID: {request.query_id}",
         f"Output Mode (caller-locked): {request.output_mode.value}",
@@ -180,10 +211,19 @@ def build_user_query_prompt(
     if compile_first:
         lines.append("")
         lines.extend(COMPILE_FIRST_GUIDANCE)
+        if exemplar_lines:
+            lines.append("")
+            lines.extend(exemplar_lines)
     mention_lines = format_grounded_mentions(grounded_mentions)
     if mention_lines:
         lines.append("")
         lines.extend(mention_lines)
+    if extra_lines:
+        lines.append("")
+        lines.extend(extra_lines)
+    if trajectory_lines:  # round 9: solved STaRK train questions (Regime B)
+        lines.append("")
+        lines.extend(trajectory_lines)
 
     lines.append("")
     lines.append(

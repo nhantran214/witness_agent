@@ -1,0 +1,33 @@
+# Round 9 follow-up (docs/round9_notes.md §7, user request 2026-12-23): does a stronger model harvest more
+# trajectory exemplars? Qwen3-32B-AWQ on 300 random questions of the Qwen3-14B harvest batch 1
+# (configs/query_sets/stark_prime_train_sx32_probe_ids.txt), same agent settings as sx_harvest
+# (current defaults with traj_exemplars_k 0, which is the harvest code: round 9 adds nothing at k = 0).
+# Train only. Code frozen in artifacts/ab_src/sx32_probe. Chain: scripts/sx32_probe.sh.
+experiment_name: sx32_probe
+model_profile: qwen3_32b_awq
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+embedder_device: cuda
+workers: 2
+cache_mode: read_write
+cache_db_path: artifacts/cache/sx32_probe.sqlite
+run_dir: artifacts/runs/sx32_probe
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: stark_prime_train
+  benchmark: stark
+  dataset: prime
+  split: train
+  graph_profile: stark_prime
+  num_queries: null
+  exclude_query_ids_path: configs/query_sets/stark_prime_train_sx32_probe_exclude.txt
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+traj_exemplars_k: 0
+# Pinned 2026-12-24: the round-10 plan flags became the default; this experiment ran without.
+plan_semantic_soft: false
+plan_attr_schema_check: false
+graph_evidence_rerank: 0
+graph_evidence_candidates: false

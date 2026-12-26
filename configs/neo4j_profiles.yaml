@@ -28,13 +28,16 @@ datasets:
     domain_id_property: "eid"
 
 split_governance:
+  # CypherBench's released split: train.json covers art, biology, soccer and terrorist_attack;
+  # test.json covers the other 7 graphs (verified 2026-12-18 by counting the `graph` field).
   dev_graphs:
     - "micro_lpg"
     - "cypherbench_terrorist_attack"
-    - "stark_prime"
-  test_graphs:
     - "cypherbench_art"
     - "cypherbench_biology"
+    - "cypherbench_soccer"
+    - "stark_prime"
+  test_graphs:
     - "cypherbench_company"
     - "cypherbench_fictional_character"
     - "cypherbench_flight_accident"

@@ -1,0 +1,32 @@
+# Round 9 (docs/round9_notes.md): STaRK trajectory harvest, batch 2 - run by scripts/sx_ab.sh only if batch 1
+# (sx_harvest) yields fewer than 300 exemplars. 1,500 other train questions (seed 43, batch 1 excluded).
+# Code frozen in artifacts/ab_src/sx_ab.
+experiment_name: sx_harvest2
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 43
+embedder_device: cuda
+workers: 2
+cache_mode: read_write
+cache_db_path: artifacts/cache/sx_harvest2.sqlite
+run_dir: artifacts/runs/sx_harvest2
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: stark_prime_train
+  benchmark: stark
+  dataset: prime
+  split: train
+  graph_profile: stark_prime
+  num_queries: 1500
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+  exclude_query_ids_path: configs/query_sets/stark_prime_train_sxh1_exclude.txt
+# Pinned 2026-12-23: traj_exemplars_k 3 became the STaRK default; this experiment ran without it.
+traj_exemplars_k: 0
+# Pinned 2026-12-24: the round-10 plan flags became the default; this experiment ran without.
+plan_semantic_soft: false
+plan_attr_schema_check: false
+graph_evidence_rerank: 0
+graph_evidence_candidates: false

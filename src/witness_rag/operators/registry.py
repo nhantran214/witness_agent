@@ -12,6 +12,7 @@ from witness_rag.compiler.ast_compiler import (
     AbsenceConstraintSpec,
     AggFn,
     AggregatePlanSpec,
+    CompareSpec,
     DirectionArg,
     PropertyFilter,
     TraversalHopSpec,
@@ -231,6 +232,9 @@ class AggregateProjectInput(_BaseOperatorInput):
     # 'either A or B' over different relations: root qualifies when ANY hop exists.
     match_any: bool = False
     chained_aggregations: bool = False
+    # 'which had more P, A or B' / 'difference in P between A and B' / 'same P?': two named
+    # root_label nodes compared on one property; no hops or agg_fn needed.
+    compare: CompareSpec | None = None
     clause_ids: tuple[str, ...] = Field(default=())
 
     @model_validator(mode="after")
@@ -298,11 +302,14 @@ class SubmitWitnessInput(_BaseOperatorInput):
     @classmethod
     def _drop_foreign_spec_keys(cls, data: Any) -> Any:
         """Models copy the whole AGGREGATE_PROJECT call (source_handle, clause_ids, ...) into
-        compiled_plan_spec; keep only the AggregatePlanSpec fields."""
+        compiled_plan_spec; keep only the AggregatePlanSpec fields. A spec without root_label
+        (e.g. {'limit': 500} copied from earlier calls) cannot be a plan: drop it, so a
+        submission with a target_handle still goes through (no target -> the usual error)."""
         if isinstance(data, dict) and isinstance(data.get("compiled_plan_spec"), dict):
             spec = data["compiled_plan_spec"]
             allowed = AggregatePlanSpec.model_fields
-            data = {**data, "compiled_plan_spec": {k: v for k, v in spec.items() if k in allowed}}
+            kept = {k: v for k, v in spec.items() if k in allowed}
+            data = {**data, "compiled_plan_spec": kept if kept.get("root_label") else None}
         return data
 
     @model_validator(mode="after")
@@ -419,8 +426,8 @@ PLAN_SPEC_COMPACT_SCHEMA: dict[str, Any] = {
 def compact_tool_parameters(schema: dict[str, Any]) -> dict[str, Any]:
     """Shrink a pydantic JSON schema for LLM tool calling without changing what is valid.
 
-    Drops `title` keys, empty/null/false defaults and `additionalProperties: false` (the
-    parser still enforces them), unwraps `anyOf: [X, null]` for optional fields,
+    Drops `title` keys, empty/null/false defaults, `additionalProperties: false` and
+    `minLength: 1` (the parser still enforces them), unwraps `anyOf: [X, null]` for optional fields,
     replaces `plan_revision` with a compact description, and prunes unreferenced `$defs`.
     """
 
@@ -434,6 +441,8 @@ def compact_tool_parameters(schema: dict[str, Any]) -> dict[str, Any]:
                     continue
                 if key == "additionalProperties" and val is False:
                     continue  # enforced by the pydantic parser (extra="forbid")
+                if key == "minLength" and val == 1:
+                    continue  # non-empty strings: enforced by the parser (~200 tokens/turn)
                 out[key] = _clean(val)
             any_of = out.get("anyOf")
             if isinstance(any_of, list) and len(any_of) == 2 and {"type": "null"} in any_of:

@@ -28,7 +28,8 @@ def open_live_graph(
     """Boot the read-only container for `graph_profile` and yield agent-ready components.
 
     Uses the artifacts written by `scripts/ingest_graph.py` (manifest.json, vector/, optional
-    review sidecar). The query embedder runs on CPU so the GPU stays free for vLLM (KTD2).
+    review sidecar). The query embedder runs on CPU so the GPU stays free for vLLM (KTD2),
+    unless `embedder_device` explicitly asks for a GPU.
     The container is stopped gracefully on exit.
     """
     profiles = load_profiles_config(profiles_path)
@@ -42,7 +43,10 @@ def open_live_graph(
             device=embedder_device,
             dim=manifest.embedding_dim,
         )
-        vector_store = client.open_vector_store(artifacts_dir / "vector", embedder=embedder)
+        vector_store = client.open_vector_store(
+            artifacts_dir / "vector", embedder=embedder,
+            allow_gpu_embedder=embedder_device != "cpu",
+        )
         sidecar_path = artifacts_dir / SIDECAR_FILENAME
         sidecar = ReviewSidecarStore(sidecar_path) if sidecar_path.exists() else None
         try:

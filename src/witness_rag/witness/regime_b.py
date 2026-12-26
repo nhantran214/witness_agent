@@ -677,6 +677,33 @@ def _infer_terminal_groups_for_candidate(
     return groups
 
 
+def _reserve_window_slots(
+    ranked: Sequence[RankedCandidate], reserved_order: Mapping[str, int], m: int
+) -> tuple[RankedCandidate, ...]:
+    """Put reserved candidates inside the first `m` (the Tier-2 window).
+
+    Reserved candidates already in the window keep their place; the others (by search rank)
+    replace the window's last non-reserved candidates, which move just after the window.
+    """
+    window = list(ranked[:m])
+    outside = sorted(
+        (c for c in ranked[m:] if c.element_id in reserved_order),
+        key=lambda c: reserved_order[c.element_id],
+    )
+    if not outside:
+        return tuple(ranked)
+    slots = max(0, m - sum(c.element_id in reserved_order for c in window))
+    moved_in = outside[:slots]
+    displaced: list[RankedCandidate] = []
+    for _ in range(len(moved_in)):
+        idx = max(i for i, c in enumerate(window) if c.element_id not in reserved_order)
+        displaced.insert(0, window.pop(idx))
+    moved = {c.element_id for c in moved_in}
+    rest = [c for c in ranked[m:] if c.element_id not in moved]
+    order = [*window, *moved_in, *displaced, *rest]
+    return tuple(c.model_copy(update={"rank": i}) for i, c in enumerate(order, start=1))
+
+
 def close_regime_b_offline_with_audit(
     *,
     trace_id: str,
@@ -696,8 +723,15 @@ def close_regime_b_offline_with_audit(
     identity_props: frozenset[str] = DEFAULT_IDENTITY_PROPS,
     soft_score_evaluator: SoftScoreEvaluator | None = None,
     completion_status: CompletionStatus | None = None,
+    reserved_eids: Sequence[str] = (),
+    post_rank: Callable[[tuple[RankedCandidate, ...]], tuple[RankedCandidate, ...]] | None = None,
 ) -> tuple[WitnessArtifact, MinimalityAuditReport]:
-    """Phase 2 Regime B closure returning the artifact and its detailed spec-based audit."""
+    """Phase 2 Regime B closure returning the artifact and its detailed spec-based audit.
+
+    `reserved_eids` (question_search_k) are candidates without clause evidence that keep a
+    place in the top_k slice and, with a Tier-2 reranker, in the last slots of its window.
+    `post_rank` may reorder the final ranking; the witness and its audit follow the new order.
+    """
     payload = (
         phase1
         if isinstance(phase1, Phase1RegimeBPayload)
@@ -716,7 +750,8 @@ def close_regime_b_offline_with_audit(
     allowed_node_props = identity_props | all_referenced_props
 
     # Pre-sort candidates deterministically before slicing top_k.
-    ordered_candidates = sorted(
+    reserved_order = {eid: i for i, eid in enumerate(dict.fromkeys(reserved_eids))}
+    presorted = sorted(
         payload.candidates,
         key=lambda c: (
             -float(c.structural_score),
@@ -725,7 +760,14 @@ def close_regime_b_offline_with_audit(
             str(c.domain_id),
             c.element_id,
         ),
+    )
+    reserved_cands = sorted(
+        (c for c in presorted if c.element_id in reserved_order),
+        key=lambda c: reserved_order[c.element_id],
     )[:top_k]
+    ordered_candidates = [
+        c for c in presorted if c.element_id not in reserved_order
+    ][: top_k - len(reserved_cands)] + reserved_cands
 
     witness_slices: dict[str, WitnessSubgraph] = {}
     # Per-candidate clause specification (terminal groups from Phase 1), used by the audit to
@@ -843,6 +885,10 @@ def close_regime_b_offline_with_audit(
     if rerank_mode == WitnessRerankMode.LLM_LISTWISE and (
         replayed_tier2_verdict is not None or tier2_backend is not None
     ):
+        if reserved_order:
+            tier1_ranked = _reserve_window_slots(
+                tier1_ranked, reserved_order, (rank_config or WitnessRankConfig()).top_m
+            )
         final_ranked, _ = apply_tier2_listwise_rerank(
             query=query,
             tier1_candidates=tier1_ranked,
@@ -850,7 +896,22 @@ def close_regime_b_offline_with_audit(
             replayed_verdict=replayed_tier2_verdict,
             config=rank_config,
             describe=tier2_describe,
+            clause_descriptions={c.clause_id: c.description for c in clause_plan.clauses},
         )
+
+    added_top = False
+    if post_rank is not None:
+        final_ranked = post_rank(final_ranked)
+        top = final_ranked[0] if final_ranked else None
+        if mode != "full_trace" and top and top.element_id not in required_groups_by_cand:
+            # A node the hook added: it has no clause evidence, only the edges of its own slice,
+            # so the audit asks that each other node there stays connected to it.
+            added_top = True
+            named = top.witness_slice.node_element_ids() - {top.element_id}
+            all_anchor_eids |= named
+            required_groups_by_cand[top.element_id] = {
+                f"evidence:{eid}": frozenset({eid}) for eid in sorted(named)
+            }
 
     # Overall witness_subgraph: top-ranked candidate's minimal witness W*(a_1) (Proposition 3),
     # or full G_pool in `full_trace` ablation mode.
@@ -887,7 +948,7 @@ def close_regime_b_offline_with_audit(
     present_props = {k for n in overall_witness.nodes for k in n.projected_props} | {
         k for e in overall_witness.edges for k in e.projected_props
     }
-    if pos_clauses and (w_nids or w_eids):
+    if pos_clauses and (w_nids or w_eids) and not added_top:
         for clause in pos_clauses:
             c_props = tuple(
                 sorted(

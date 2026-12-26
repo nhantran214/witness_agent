@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import operator
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -33,6 +34,7 @@ from witness_rag.contracts.clauses import (
     OutputMode,
     PlanRevision,
 )
+from witness_rag.contracts.cues import has_aggregation_cue, has_distinct_value_cue
 from witness_rag.contracts.trace import OperatorStepRecord
 from witness_rag.contracts.witness import (
     AbsenceCertificate,
@@ -56,13 +58,27 @@ from witness_rag.neo4j.schema_registry import (
     escape_cypher_identifier,
 )
 from witness_rag.operators.ast_repair import (
+    aggregate_sort_refs,
+    ast_repair_v3,
+    ast_repair_v4,
     count_of_named_entity_property,
+    dedupe_return_fields,
     either_or_to_match_any,
     fold_attribute_hops,
+    has_count_cue,
+    implicit_group_keys,
     relationship_filters_to_hops,
     rewrite_degenerate_aggregation,
     split_qualified_agg_prop,
+    superlative_one,
+    unwind_scalar,
 )
+from witness_rag.operators.ast_repair_v5 import (
+    date_literals,
+    relocate_name_filter,
+    twin_answer,
+)
+from witness_rag.operators.gazetteer import NameGazetteer, build_gazetteer
 from witness_rag.operators.observation import (
     ObservationBuilder,
     extract_keyword_snippet,
@@ -100,6 +116,7 @@ class GraphQueryClient(Protocol):
         compiled: CompiledQuery,
         *,
         timeout_s: float | None = None,
+        max_rows: int | None = None,
     ) -> QueryExecutionResult: ...
 
     def execute_read_safe(
@@ -108,6 +125,8 @@ class GraphQueryClient(Protocol):
         params: Mapping[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        max_rows: int | None = None,
+        retry: bool = True,
     ) -> QueryExecutionResult: ...
 
     def hydrate_nodes_by_element_ids(
@@ -268,25 +287,36 @@ def _format_rel_fragment(
     return f"-{inner}-"
 
 
+_ORDER_OPS: dict[str, Callable[[Any, Any], bool]] = {
+    "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+}
+
+
+# Round 6: name gazetteers by graph snapshot (shared by every executor of a process).
+_GAZETTEERS: dict[str, NameGazetteer] = {}
+
+
 def _matches_single_filter(val: Any, flt: PropertyFilter) -> bool:
     if flt.op == "IS_NULL":
         return val is None
     if flt.op == "IS_NOT_NULL":
         return val is not None
     if val is None:
-        return False
+        return flt.or_null
     if flt.op == "=":
         return bool(val == flt.value)
     if flt.op == "!=":
         return bool(val != flt.value)
-    if flt.op == "<":
-        return bool(val < flt.value)
-    if flt.op == "<=":
-        return bool(val <= flt.value)
-    if flt.op == ">":
-        return bool(val > flt.value)
-    if flt.op == ">=":
-        return bool(val >= flt.value)
+    if flt.op in _ORDER_OPS:
+        cmp = _ORDER_OPS[flt.op]
+        try:
+            return bool(cmp(val, flt.value))
+        except TypeError:
+            # e.g. an int property against the string '50': compare as numbers, else no match.
+            try:
+                return bool(cmp(float(val), float(flt.value)))
+            except (TypeError, ValueError):
+                return False
     if flt.op == "IN":
         return bool(val in flt.value)
     if flt.op == "CONTAINS":
@@ -405,6 +435,24 @@ class OperatorExecutor:
         # The natural-language question of the current run (set by the orchestrator); only
         # read by repairs that need its connectives ('either A or B').
         self.question: str = ""
+        # Round 3 Q4 (AgentBudgetConfig.distinct_by_node): distinct-entity tables keep one row
+        # per node unless the question asks for distinct values. Set by the runtime.
+        self.distinct_by_node = False
+        # Round 4 (AgentBudgetConfig.ast_repair_v2): attribute-hop fields read the attribute,
+        # aggregate-named / post-aggregation sort keys, COUNT of the grouped variable itself.
+        self.ast_repair_v2 = False
+        # Ablation (AgentBudgetConfig.ast_repair): off = no rewrite of the agent's AST at all.
+        self.ast_repair = True
+        # Round 4 (AgentBudgetConfig.superlative_one): one-extreme-entity questions are arg-max.
+        self.superlative_one = False
+        # Round 6 (AgentBudgetConfig.ast_repair_v3): null comparisons, copied root names, scalar
+        # UNWIND, time intervals, unrequested limits, counts/groups of the named entity.
+        self.ast_repair_v3 = False
+        # Round 6b (AgentBudgetConfig.ast_repair_v4): names for 'names of', age sort direction.
+        self.ast_repair_v4 = False
+        # Round 11 (AgentBudgetConfig.ast_repair_v5): date literals, names on the wrong node
+        # type (empty results only), the other end of 'same ... as X'.
+        self.ast_repair_v5 = False
         self.hub_degree_warning_threshold = hub_degree_warning_threshold
         self.default_k = default_k
         self.observation_builder = observation_builder or ObservationBuilder()
@@ -2399,14 +2447,63 @@ class OperatorExecutor:
     ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
         """Attribute hops, relationship-named filters and `var.prop` agg_props (ast_repair)."""
         notes: list[str] = []
-        for step in (fold_attribute_hops, relationship_filters_to_hops):
-            spec, step_notes = step(spec, self.registry)
-            notes.extend(step_notes)
+        spec, step_notes = fold_attribute_hops(
+            spec, self.registry, attr_first=self.ast_repair_v2
+        )
+        notes.extend(step_notes)
+        spec, step_notes = relationship_filters_to_hops(spec, self.registry)
+        notes.extend(step_notes)
         spec, agg_notes = split_qualified_agg_prop(spec)
         notes.extend(agg_notes)
         spec, count_notes = count_of_named_entity_property(spec, self.registry)
         notes.extend(count_notes)
         return spec, tuple(notes)
+
+    def _repair_before_compile(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """Every deterministic rewrite that needs no query result, in its fixed order."""
+        if not self.ast_repair:
+            spec, var_notes = self._rename_colliding_rel_vars(spec)
+            if self.distinct_by_node and not has_distinct_value_cue(self.question):
+                spec = spec.model_copy(update={"distinct_rows": "node"})
+            return spec, var_notes
+        spec, schema_notes = self._repair_schema_misuse(spec)
+        spec, var_notes = self._rename_colliding_rel_vars(spec)
+        var_notes = (*schema_notes, *var_notes)
+        spec, ref_notes = self._repair_entity_refs(spec)
+        spec, filter_notes = self._resolve_duplicated_equalities(spec)
+        spec, move_notes = self._move_root_filters_to_hops(spec)
+        spec, in_notes = self._merge_conflicting_equalities(spec)
+        spec, dup_notes = self._merge_duplicate_hops(spec)
+        spec, or_notes = either_or_to_match_any(spec, self.question)
+        spec, group_notes = implicit_group_keys(spec)
+        if self.distinct_by_node and not has_distinct_value_cue(self.question):
+            spec = spec.model_copy(update={"distinct_rows": "node"})
+        sort_notes: tuple[str, ...] = ()
+        if self.ast_repair_v3:
+            # Before superlative_one, which leaves UNWIND row streams alone.
+            spec, sort_notes = unwind_scalar(spec, self.registry)
+        if self.ast_repair_v2:
+            spec, agg_sort_notes = aggregate_sort_refs(spec, self.registry, self.question)
+            spec, dedupe_notes = dedupe_return_fields(spec, self.registry)
+            sort_notes = (*sort_notes, *agg_sort_notes, *dedupe_notes)
+        if self.superlative_one:
+            spec, sup_notes = superlative_one(spec, self.registry, self.question)
+            sort_notes = (*sort_notes, *sup_notes)
+        if self.ast_repair_v3:
+            spec, v3_notes = ast_repair_v3(spec, self.registry, self.question)
+            sort_notes = (*sort_notes, *v3_notes)
+        if self.ast_repair_v4:
+            spec, v4_notes = ast_repair_v4(spec, self.registry, self.question)
+            sort_notes = (*sort_notes, *v4_notes)
+        if self.ast_repair_v5:
+            spec, date_notes = date_literals(spec, self.registry)
+            sort_notes = (*sort_notes, *date_notes)
+        return spec, (
+            *var_notes, *ref_notes, *filter_notes, *move_notes, *in_notes,
+            *dup_notes, *or_notes, *group_notes, *sort_notes,
+        )
 
     @staticmethod
     def _rename_colliding_rel_vars(
@@ -2574,6 +2671,91 @@ class OperatorExecutor:
             spec.model_copy(update={"root_filters": tuple(root_filters), "hops": tuple(hops)}),
             tuple(notes),
         )
+
+    def _relocate_missing_names(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """Round 11: a name no node of its label has, but nodes of one other label do, moves to
+        a node of that label (`relocate_name_filter`)."""
+        notes: list[str] = []
+        for slot, raw_label, flt in self._value_filter_slots(spec)[: self._MAX_FILTER_PROBES]:
+            if flt.prop != "name" or not self._missing_values(raw_label, flt):
+                continue
+            label = self.registry.resolve_label(raw_label)
+            values = flt.value if flt.op == "IN" and isinstance(flt.value, list) else [flt.value]
+            carriers = [
+                other
+                for other in self.registry.labels
+                if other != label
+                and all(
+                    self._value_exists(other, flt.model_copy(update={"op": "=", "value": v}))
+                    for v in values
+                )
+            ]
+            var = spec.root_var if slot < 0 else spec.hops[slot].dst_var
+            for carrier in carriers:
+                moved, moved_notes = relocate_name_filter(
+                    spec, self.registry, var=var, flt=flt, label=carrier, value=flt.value,
+                    unique=len(carriers) == 1,
+                )
+                if moved_notes:
+                    spec = moved
+                    notes.extend(moved_notes)
+                    break
+        if notes:
+            spec, or_notes = either_or_to_match_any(spec, self.question)
+            notes.extend(or_notes)
+        return spec, tuple(notes)
+
+    def _run_repaired(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[CompiledQuery, Any, tuple[dict[str, Any], ...]] | None:
+        """Result of a repaired query, or None when it fails or is empty (the original stays)."""
+        try:
+            compiled = self.compiler.compile_aggregate_project(spec)
+            result = self.client.execute_compiled(compiled)
+        except Exception:  # noqa: BLE001 - a repair may never turn a valid query into an error
+            return None
+        rows = tuple(dict(r) for r in result.rows)
+        return None if _is_empty_result(spec, rows) else (compiled, result, rows)
+
+    def _repair_compare_names(
+        self, spec: AggregatePlanSpec
+    ) -> tuple[AggregatePlanSpec, tuple[str, ...]]:
+        """A compared name no node has: use its unique existing spelling variant (a leading
+        'the', case, plural), else name the closest existing names."""
+        assert spec.compare is not None
+        label = self.registry.resolve_label(spec.root_label)
+        names = list(spec.compare.names)
+        notes: list[str] = []
+        for i, v in enumerate(names):
+            if self._value_exists(label, PropertyFilter(prop="name", op="=", value=v)) is not False:
+                continue
+            stripped = v[4:] if v.lower().startswith("the ") else v
+            variants = [stripped, *_value_variants(stripped)] if stripped != v else (
+                _value_variants(v)
+            )
+            hit = next(
+                (
+                    w for w in dict.fromkeys(variants)
+                    if self._value_exists(label, PropertyFilter(prop="name", op="=", value=w))
+                ),
+                None,
+            )
+            if hit is not None:
+                names[i] = hit
+                notes.append(f"[VALUE_REPAIR] no {label} is named {v!r}; used {hit!r}.")
+            else:
+                close = self._closest_names(label, v)
+                notes.append(
+                    f"compare name {v!r} matches no {label}"
+                    + (f"; closest names: {close}" if close else "")
+                    + ". Copy the exact name (ANCHOR_SEARCH) and call again."
+                )
+        if names == list(spec.compare.names):
+            return spec, tuple(notes)
+        fixed = spec.compare.model_copy(update={"names": tuple(names)})
+        return spec.model_copy(update={"compare": fixed}), tuple(notes)
 
     def _closest_names(self, label: str, value: Any, *, k: int = 3) -> list[str]:
         """Up to k names of `label` nodes that fulltext-match `value` (suggestions only)."""
@@ -2752,49 +2934,89 @@ class OperatorExecutor:
                 is_union_plan=args.is_union_plan,
                 match_any=args.match_any,
                 chained_aggregations=args.chained_aggregations,
+                compare=args.compare,
                 bound_clause_ids=args.clause_ids,
             )
 
-        spec, schema_notes = self._repair_schema_misuse(spec)
-        spec, var_notes = self._rename_colliding_rel_vars(spec)
-        var_notes = (*schema_notes, *var_notes)
-        spec, ref_notes = self._repair_entity_refs(spec)
-        spec, filter_notes = self._resolve_duplicated_equalities(spec)
-        spec, move_notes = self._move_root_filters_to_hops(spec)
-        spec, in_notes = self._merge_conflicting_equalities(spec)
-        spec, dup_notes = self._merge_duplicate_hops(spec)
-        spec, or_notes = either_or_to_match_any(spec, self.question)
-        filter_notes = (
-            *handle_notes, *var_notes, *ref_notes, *filter_notes, *move_notes, *in_notes,
-            *dup_notes, *or_notes,
-        )
+        spec, repair_notes = self._repair_before_compile(spec)
+        filter_notes = (*handle_notes, *repair_notes)
         try:
             compiled = self.compiler.compile_aggregate_project(spec)
         except SchemaRepairError as exc:
+            unrequested = (
+                self.ast_repair_v2
+                and exc.error_code == "DEGENERATE_AGGREGATION"
+                and not has_aggregation_cue(self.question)
+            )
             rewritten = (
-                rewrite_degenerate_aggregation(spec, self.registry)
-                if exc.error_code == "DEGENERATE_AGGREGATION"
+                rewrite_degenerate_aggregation(
+                    spec, self.registry,
+                    # Round 6: counting the other end needs a counting question ('sorted by
+                    # date of birth' is no count; round 4 §4.2).
+                    count_other_end=self.ast_repair_v2
+                    and (not self.ast_repair_v3 or has_count_cue(self.question)),
+                )
+                if exc.error_code == "DEGENERATE_AGGREGATION" and not unrequested
                 else None
             )
-            if rewritten is None:
+            if unrequested:
+                # Round 4: the question asks for no aggregate; the table is the plain fields.
+                rewritten = (
+                    spec.model_copy(update={
+                        "agg_fn": None, "agg_var": None, "agg_prop": None, "group_by": (),
+                    }),
+                    (
+                        "[AST_REPAIR] the question asks for no count or aggregate; dropped "
+                        f"{spec.agg_fn} and group_by and returned the fields.",
+                    ),
+                )
+            if rewritten is None or not self.ast_repair:
                 raise
             spec, agg_notes = rewritten
             filter_notes = (*filter_notes, *agg_notes)
             compiled = self.compiler.compile_aggregate_project(spec)
         qres = self.client.execute_compiled(compiled)
         rows = tuple(dict(r) for r in qres.rows)
+        row_cap_hit = bool(getattr(qres, "row_cap_hit", False))
+        if row_cap_hit:
+            filter_notes = (
+                *filter_notes,
+                f"[ROW_CAP] the table has more than {len(rows)} rows; only the first {len(rows)} "
+                "were read. Add the question's filters (or an aggregate) to narrow it.",
+            )
         empty_certificate: dict[str, Any] | None = None
         if _is_empty_result(spec, rows):
-            repaired, value_notes = self._repair_phantom_values(spec)
-            if value_notes:
+            repaired, value_notes = (
+                self._repair_compare_names(spec)
+                if spec.compare is not None
+                else self._repair_phantom_values(spec)
+            )
+            if value_notes and self.ast_repair:
                 r_compiled = self.compiler.compile_aggregate_project(repaired)
                 r_res = self.client.execute_compiled(r_compiled)
                 r_rows = tuple(dict(r) for r in r_res.rows)
                 if not _is_empty_result(repaired, r_rows):
                     spec, compiled, qres, rows = repaired, r_compiled, r_res, r_rows
                     filter_notes = (*filter_notes, *value_notes)
+        if self.ast_repair_v5 and self.ast_repair:
+            for rule in ("relocate", "twin"):
+                if rule == "twin":
+                    fixed, v5_notes = twin_answer(spec, self.registry, self.question)
+                elif _is_empty_result(spec, rows):
+                    fixed, v5_notes = self._relocate_missing_names(spec)
+                else:
+                    continue
+                ran = self._run_repaired(fixed) if v5_notes else None
+                if ran is not None:
+                    spec, (compiled, qres, rows) = fixed, ran
+                    row_cap_hit = bool(getattr(qres, "row_cap_hit", False))
+                    filter_notes = (*filter_notes, *v5_notes)
         if _is_empty_result(spec, rows):
-            phantom_notes = self._zero_row_diagnosis(spec)
+            phantom_notes = (
+                self._repair_compare_names(spec)[1]
+                if spec.compare is not None
+                else self._zero_row_diagnosis(spec)
+            )
             conflict_notes = () if phantom_notes else self._conflict_diagnosis(spec)
             filter_notes = (*filter_notes, *phantom_notes, *conflict_notes)
             empty_certificate = {
@@ -2802,6 +3024,7 @@ class OperatorExecutor:
                 "phantom_filters": list(phantom_notes),
                 "conflicts": list(conflict_notes),
             }
+        compiled = replace(compiled, repairs=(*compiled.warnings, *filter_notes))
         columns = tuple(rows[0].keys()) if rows else ()
 
         scalar_val: Any = None
@@ -2881,7 +3104,7 @@ class OperatorExecutor:
             psjs_fallback_mode=compiled.psjs_fallback_mode,
             raw_rows=rows,
             total_matched=len(rows),
-            truncated=spec.limit is not None and len(rows) >= spec.limit,
+            truncated=row_cap_hit or (spec.limit is not None and len(rows) >= spec.limit),
             payload_lines=payload_lines,
             extra_notes=(*compiled.warnings, *filter_notes),
             db_latency_ms=qres.elapsed_ms,
@@ -3062,6 +3285,23 @@ class OperatorExecutor:
     # ------------------------------------------------------------------
     # 10. SCORE_SEMANTIC
     # ------------------------------------------------------------------
+    def name_gazetteer(self) -> NameGazetteer | None:
+        """Round 6 verbatim-name gazetteer of this graph (None if the client cannot list names).
+
+        Built once per graph snapshot and process: one read query per label.
+        """
+        loader = getattr(self.client, "name_index", None)
+        if loader is None:
+            return None
+        manifest = getattr(self.client, "manifest", None)
+        key = getattr(manifest, "db_snapshot_id", None) or str(id(self.client))
+        gaz = _GAZETTEERS.get(key)
+        if gaz is None:
+            labels = list(self.registry.labels)
+            gaz = build_gazetteer(loader(labels), labels)
+            _GAZETTEERS[key] = gaz
+        return gaz
+
     def question_similarity(
         self, question: str, domain_ids: Sequence[DomainId]
     ) -> dict[DomainId, float]:
@@ -3174,6 +3414,17 @@ class OperatorExecutor:
         compiled_query: CompiledQuery | None = None
         compiled_cypher: str | None = None
         psjs_fallback = False
+        extra_notes: tuple[str, ...] = ()
+        if args.compiled_plan_spec is not None and args.target_handle in workspace.tables:
+            # The table already carries the query that built it, with the executor's repairs.
+            # Models copy their *raw* AGGREGATE_PROJECT arguments here; compiling those again
+            # re-raised errors the repairs had fixed (DEGENERATE_AGGREGATION on a correct
+            # table: 15/400 CB dev runs, which then "fixed" the right answer into a wrong one).
+            args = args.model_copy(update={"compiled_plan_spec": None})
+            extra_notes = (
+                f"compiled_plan_spec ignored: table '{args.target_handle}' already carries "
+                "the query that built it.",
+            )
         if args.compiled_plan_spec is not None:
             compiled_query = self.compiler.compile_aggregate_project(args.compiled_plan_spec)
             compiled_cypher = compiled_query.cypher
@@ -3215,4 +3466,5 @@ class OperatorExecutor:
             submission_payload=submission,
             payload_lines=(summary_line,),
             data=submission.model_dump(mode="json"),
+            extra_notes=extra_notes,
         )

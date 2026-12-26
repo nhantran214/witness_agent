@@ -1,0 +1,44 @@
+# Round 8b (docs/round8_notes.md §5): fresh dev slice cb9 (150 unseen questions per graph; disjoint from cb4*..cb8*).
+# Control: current defaults, live. Code frozen in artifacts/ab_src/cbx9. Chain: scripts/cbx9.sh.
+experiment_name: cb9_r8base
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+embedder_device: cuda
+workers: 2
+cache_mode: read_write
+cache_db_path: artifacts/cache/cb9_r8base.sqlite
+run_dir: artifacts/runs/cb9_r8base
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: cypherbench_art_dev
+  benchmark: cypherbench
+  dataset: art
+  split: dev
+  graph_profile: cypherbench_art
+  num_queries: 150
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_art
+  exclude_query_ids_path: configs/query_sets/cypherbench_art_dev_r9_exclude.txt
+- name: cypherbench_soccer_dev
+  benchmark: cypherbench
+  dataset: soccer
+  split: dev
+  graph_profile: cypherbench_soccer
+  num_queries: 150
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_soccer
+  exclude_query_ids_path: configs/query_sets/cypherbench_soccer_dev_r9_exclude.txt
+- name: cypherbench_terrorist_attack_dev
+  benchmark: cypherbench
+  dataset: terrorist_attack
+  split: dev
+  graph_profile: cypherbench_terrorist_attack
+  num_queries: 150
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_terrorist_attack
+  exclude_query_ids_path: configs/query_sets/cypherbench_terrorist_attack_dev_r9_exclude.txt
+# Ran before ast_repair_v5 became the CypherBench default (2026-12-25).
+ast_repair_v5: false

@@ -13,13 +13,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from tests.fixtures.budgets import legacy_budget
 from tests.unit.test_agent_orchestrator import (
     _anchor_alice_args,
     _make_diamond_components,
     _tool_call_step,
 )
 from witness_rag.agent.answer_type import parse_answer_labels
-from witness_rag.agent.orchestrator import AgentBudgetConfig, WitnessAgentOrchestrator
+from witness_rag.agent.orchestrator import WitnessAgentOrchestrator
 from witness_rag.contracts.clauses import Clause, ClauseMode, ClausePlan, ClauseType
 from witness_rag.contracts.trace import OutputMode, QueryRequest
 from witness_rag.contracts.witness import CompletionStatus
@@ -65,7 +66,7 @@ def _run(script: list[dict[str, Any]], question: str = _QUESTION, **budget: Any)
     orch = WitnessAgentOrchestrator(
         llm_adapter=llm, executor=executor, verifier=verifier,
         schema_registry=client.registry, db_snapshot_id=snapshot_id,
-        budget=AgentBudgetConfig(max_steps=8, **budget),
+        budget=legacy_budget(max_steps=8, **budget),
     )
     res = orch.run(QueryRequest(query_id="q", query=question,
                                 output_mode=OutputMode.RANKED_ENTITIES),

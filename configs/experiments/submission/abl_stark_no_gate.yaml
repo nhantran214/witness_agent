@@ -1,0 +1,69 @@
+# Written by scripts/make_submission_configs.py.
+experiment_name: sub_abl_stark_no_gate
+model_profile: qwen3_14b_awq
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+n_trajectories: 1
+max_steps: 10
+max_verifier_rejections: 2
+max_plan_revisions: 2
+max_parse_retries: 2
+max_nodes_touched: 5000
+max_total_tokens: 160000
+clause_planning: llm
+regime_a_compile_first: true
+mention_grounding: true
+answer_shaping: true
+question_rank_scoring: true
+relaxed_empty_ranking: true
+witness_rerank_mode: llm_listwise
+answer_type_guard: true
+prefetch_answer_type: true
+inline_spot_check: true
+embedder_device: cuda
+json_repair: true
+clean_history: true
+terse_submit: true
+anchor_completion: true
+anchor_completion_max: 40
+closure_top_k: 40
+tier2_top_m: 40
+tier2_clause_evidence: true
+close_after_rejection: true
+stall_stop_after: 2
+auto_submit: true
+drop_sort_key: true
+answer_shape_checks: true
+distinct_by_node: true
+auto_submit_b: true
+pre_ground_anchors: true
+ast_repair_v2: true
+superlative_one: true
+schema_path_hints: false
+ast_repair_v3: true
+ast_repair_v4: true
+tier2_max_prompt_tokens: 8192
+traj_exemplars_k: 3
+cache_mode: read_write
+cache_db_path: artifacts/cache/sub_abl_stark_no_gate.sqlite
+run_dir: artifacts/runs/sub_abl_stark_no_gate
+vllm_bin: .venv-vllm/bin/vllm
+workers: 2
+reranker_top_k: 20
+splits:
+- name: stark_prime_test
+  benchmark: stark
+  dataset: prime
+  split: test
+  graph_profile: stark_prime
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+  stark_protocol_index: artifacts/stark_prime/stark_protocol
+  num_queries: 1000
+plan_semantic_soft: true
+plan_attr_schema_check: true
+graph_evidence_rerank: 5
+graph_evidence_candidates: true
+verifier_gate: false

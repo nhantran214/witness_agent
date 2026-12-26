@@ -1,0 +1,27 @@
+# Round 11 step 0 (docs/round11_notes.md): do the defaults tuned on Qwen3-14B carry over to llama3_1_8b_ab?
+# Arm nok: current defaults without trajectory exemplars. Code frozen in artifacts/ab_src/r11s0. Chain: scripts/r11s0.sh.
+experiment_name: r11s0_l8_sx_nok
+model_profile: llama3_1_8b_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 47
+embedder_device: cuda
+workers: 4
+cache_mode: read_write
+cache_db_path: artifacts/cache/r11s0_l8_sx_nok.sqlite
+run_dir: artifacts/runs/r11s0_l8_sx_nok
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: stark_prime_train
+  benchmark: stark
+  dataset: prime
+  split: train
+  graph_profile: stark_prime
+  num_queries: 300
+  exclude_query_ids_path: configs/query_sets/stark_prime_train_sxh12_exclude.txt
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+traj_exemplars_k: 0
+graph_evidence_rerank: 0
+graph_evidence_candidates: false

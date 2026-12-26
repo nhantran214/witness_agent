@@ -40,3 +40,13 @@ _ATTRIBUTE_LITERAL_RE = re.compile(
 def has_attribute_literal_cue(text: str) -> bool:
     """True when the text carries a number, date, comparison or negation to filter on."""
     return _ATTRIBUTE_LITERAL_RE.search(text or "") is not None
+
+
+# The question asks for distinct values ('unique genders', 'different nicknames'), not for
+# one row per entity.
+_DISTINCT_VALUE_RE = re.compile(r"\b(?:unique|distinct|different)\b", re.IGNORECASE)
+
+
+def has_distinct_value_cue(text: str) -> bool:
+    """True when the question asks for distinct values rather than one row per entity."""
+    return _DISTINCT_VALUE_RE.search(text or "") is not None

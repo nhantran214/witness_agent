@@ -94,6 +94,9 @@ def stark_item_from_artifact(
     )
 
 
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+
+
 def score_stark_query(
     query_id: str,
     predicted_ids: Sequence[DomainId],
@@ -160,9 +163,11 @@ def score_stark_query(
             failure_reason=eff_reason,
         )
 
-    all_int = all(isinstance(x, int) for x in dedup_preds) and all(
-        isinstance(x, int) for x in gt_unique
-    )
+    # An id outside int64 (e.g. a model inventing a 20-digit number) cannot be a node id: the
+    # string comparison below keeps its rank position and scores it as a miss.
+    all_int = all(
+        isinstance(x, int) and _INT64_MIN <= x <= _INT64_MAX for x in dedup_preds
+    ) and all(isinstance(x, int) for x in gt_unique)
     if all_int:
         preds_arr = np.asarray(dedup_preds, dtype=np.int64)
         gt_arr = np.asarray(gt_unique, dtype=np.int64)

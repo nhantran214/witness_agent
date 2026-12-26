@@ -20,6 +20,8 @@ from witness_rag.contracts.clauses import (
 from witness_rag.contracts.clauses import (
     PlanRevision as PlanRevision,
 )
+from witness_rag.llm.hop_vars import HopVarMode, fill_hop_vars
+from witness_rag.neo4j.schema_registry import SchemaSymbolRegistry
 from witness_rag.operators.registry import OperatorDisabledError, OperatorRegistry
 
 # Explicit alias matching F2 / U6 terminology.
@@ -64,6 +66,15 @@ class ParsedToolCall(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
     plan_revision: PlanRevision | None = None
     raw_tool_call_id: str | None = None
+    # The arguments as the model wrote them (after any repair), without `plan_revision`; used
+    # to replay the call in the conversation history without schema defaults.
+    raw_arguments: dict[str, Any] = Field(default_factory=dict)
+    # True when the payload was invalid JSON and `json_repair` recovered it.
+    json_repaired: bool = False
+    # Number of `target_*` / `dst_*` fields renamed to the operator schema's own name.
+    fields_renamed: int = 0
+    # Number of hop variable names (`src_var` / `rel_var` / `dst_var`) the parser filled in.
+    hop_vars_filled: int = 0
 
     @property
     def operator(self) -> OperatorName:
@@ -158,6 +169,69 @@ def _repair_premature_arguments_close(text: str) -> dict[str, Any] | None:
     return {"name": head.get("name"), "arguments": merged}
 
 
+_PLAN_REVISION_KEYS = frozenset({"reason", "rationale", "add_clauses", "update_clauses"})
+
+
+def _balance_json(text: str) -> str:
+    """Close what the model left open and drop closers that match nothing.
+
+    Qwen3-14B often ends a tool call one or two `}` short after a nested `plan_revision`, or
+    adds a surplus `}` (or a stray `)`). The scan is string-aware; a closer of the wrong kind
+    first closes the inner containers it skips over.
+    """
+    out: list[str] = []
+    stack: list[str] = []
+    in_str = escaped = False
+    for ch in text:
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+            out.append(ch)
+        elif ch in "}]":
+            if ch not in stack:
+                continue  # surplus closer
+            while stack[-1] != ch:
+                out.append(stack.pop())
+            out.append(stack.pop())
+        elif ch == ")":
+            continue
+        else:
+            out.append(ch)
+    if in_str:
+        out.append('"')
+    out.extend(reversed(stack))
+    return "".join(out)
+
+
+def _hoist_misplaced_keys(call: Any) -> Any:
+    """Move operator keys that a repaired payload left beside `name` or inside
+    `plan_revision` back into `arguments`."""
+    if not isinstance(call, Mapping) or not isinstance(call.get("arguments"), Mapping):
+        return call
+    args = dict(call["arguments"])
+    for key, val in call.items():
+        if key not in ("name", "arguments", "id", "type"):
+            args.setdefault(key, val)
+    rev = args.get("plan_revision")
+    if isinstance(rev, Mapping):
+        rev = dict(rev)
+        for key in [k for k in rev if k not in _PLAN_REVISION_KEYS]:
+            args.setdefault(key, rev.pop(key))
+        args["plan_revision"] = rev
+    return {"name": call.get("name"), "arguments": args}
+
+
 def _single_constraint_intersect_as_expand(args: Mapping[str, Any]) -> dict[str, Any] | None:
     """Rewrite a one-constraint PATTERN_INTERSECT into the equivalent TYPED_EXPAND.
 
@@ -192,17 +266,105 @@ def _single_constraint_intersect_as_expand(args: Mapping[str, Any]) -> dict[str,
     return {k: v for k, v in expand.items() if v is not None}
 
 
+_FAR_END_FIELDS = ("label", "filters")
+
+
+def _rename_far_end(item: Mapping[str, Any], *, alias: str, own: str) -> tuple[dict[str, Any], int]:
+    """Rename `<alias>_label` / `<alias>_filters` to `<own>_...`. An empty duplicate is dropped;
+    two different values are left alone, so the schema still rejects the contradiction."""
+    out = dict(item)
+    renamed = 0
+    for field in _FAR_END_FIELDS:
+        theirs, ours = f"{alias}_{field}", f"{own}_{field}"
+        if theirs not in out:
+            continue
+        value, current = out[theirs], out.get(ours)
+        if value and current and value != current:
+            continue
+        del out[theirs]
+        if value and not current:
+            out[ours] = value
+        renamed += 1
+    return out, renamed
+
+
+def _rename_plan_hops(plan: Any) -> tuple[Any, int]:
+    if not isinstance(plan, Mapping) or not isinstance(plan.get("hops"), list | tuple):
+        return plan, 0
+    hops: list[Any] = []
+    total = 0
+    for hop in plan["hops"]:
+        if isinstance(hop, Mapping):
+            hop, renamed = _rename_far_end(hop, alias="target", own="dst")
+            total += renamed
+        hops.append(hop)
+    return ({**plan, "hops": hops}, total) if total else (plan, 0)
+
+
+def _unify_endpoint_names(
+    op: OperatorName, args: Mapping[str, Any]
+) -> tuple[dict[str, Any], int]:
+    """Give the far end of a relationship the name this operator's schema uses.
+
+    Our own tools disagree: TYPED_EXPAND says `target_label` / `target_filters`, a hop of
+    AGGREGATE_PROJECT (or of a submitted plan) `dst_label` / `dst_filters`. Models carry one
+    name over to the other tool; the meaning is the same, so the call need not be rejected.
+    """
+    if op == OperatorName.TYPED_EXPAND:
+        return _rename_far_end(args, alias="dst", own="target")
+    out = dict(args)
+    total = 0
+    if op == OperatorName.AGGREGATE_PROJECT:
+        out, total = _rename_plan_hops(out)
+    for key in ("plan_spec", "compiled_plan_spec"):
+        if key in out:
+            out[key], renamed = _rename_plan_hops(out[key])
+            total += renamed
+    return out, total
+
+
+def _fill_missing_hop_vars(
+    op: OperatorName, args: Mapping[str, Any], registry: SchemaSymbolRegistry, mode: HopVarMode
+) -> tuple[dict[str, Any], int]:
+    out = dict(args)
+    total = 0
+    if op == OperatorName.AGGREGATE_PROJECT:
+        out, total = fill_hop_vars(out, registry, mode=mode)
+    for key in ("plan_spec", "compiled_plan_spec"):
+        if isinstance(out.get(key), Mapping):
+            out[key], filled = fill_hop_vars(out[key], registry, mode=mode)
+            total += filled
+    return out, total
+
+
 class ToolCallParser:
     """Strictly parses and validates raw LLM tool calls against OperatorRegistry schemas."""
 
-    def __init__(self, operator_registry: OperatorRegistry) -> None:
+    def __init__(
+        self,
+        operator_registry: OperatorRegistry,
+        *,
+        json_repair: bool = False,
+        endpoint_aliases: bool = False,
+        infer_hop_vars: HopVarMode = "off",
+        schema_registry: SchemaSymbolRegistry | None = None,
+    ) -> None:
         self.operator_registry = operator_registry
+        # Latency group 4: recover unbalanced-bracket JSON instead of spending a repair turn.
+        self.json_repair = json_repair
+        # Round 11: accept `target_*` and `dst_*` for the far end of a relationship everywhere.
+        self.endpoint_aliases = endpoint_aliases
+        if infer_hop_vars != "off" and schema_registry is None:
+            raise ValueError("infer_hop_vars needs the schema_registry")
+        self.infer_hop_vars: HopVarMode = infer_hop_vars
+        self.schema_registry = schema_registry
 
     def _extract_name_and_args(
         self,
         raw_call: Mapping[str, Any] | str,
-    ) -> tuple[str, dict[str, Any], str | None]:
+    ) -> tuple[str, dict[str, Any], str | None, bool]:
         call_obj: Mapping[str, Any]
+        repaired_json = False
         if isinstance(raw_call, str):
             text = raw_call.strip()
             if not text:
@@ -222,6 +384,10 @@ class ToolCallParser:
                 if repaired is None:
                     with contextlib.suppress(json.JSONDecodeError):
                         repaired = _loads_first_object(text)
+                if repaired is None and self.json_repair:
+                    with contextlib.suppress(json.JSONDecodeError):
+                        repaired = _hoist_misplaced_keys(json.loads(_balance_json(text)))
+                        repaired_json = True
                 if repaired is not None:
                     decoded = repaired
                 else:
@@ -276,15 +442,24 @@ class ToolCallParser:
                 try:
                     parsed_args = _loads_first_object(raw_args_s)
                 except json.JSONDecodeError as exc:
-                    raise ToolCallParseError(
-                        error_code="MALFORMED_ARGUMENTS_JSON",
-                        message=f"Malformed JSON in tool call arguments for '{raw_name}': {exc}",
-                        repair_message=(
-                            f"Arguments for {raw_name} were not valid JSON ({exc}). "
-                            "Re-emit valid JSON matching the operator schema."
-                        ),
-                        raw_payload=raw_call,
-                    ) from exc
+                    if self.json_repair:
+                        with contextlib.suppress(json.JSONDecodeError):
+                            parsed_args = _hoist_misplaced_keys(
+                                {"arguments": json.loads(_balance_json(raw_args_s))}
+                            )["arguments"]
+                            repaired_json = True
+                    if not repaired_json:
+                        raise ToolCallParseError(
+                            error_code="MALFORMED_ARGUMENTS_JSON",
+                            message=(
+                                f"Malformed JSON in tool call arguments for '{raw_name}': {exc}"
+                            ),
+                            repair_message=(
+                                f"Arguments for {raw_name} were not valid JSON ({exc}). "
+                                "Re-emit valid JSON matching the operator schema."
+                            ),
+                            raw_payload=raw_call,
+                        ) from exc
                 if isinstance(parsed_args, str):
                     # Some tool parsers (vLLM hermes) double-encode: a JSON string of JSON.
                     with contextlib.suppress(json.JSONDecodeError):
@@ -307,11 +482,11 @@ class ToolCallParser:
                 raw_payload=raw_call,
             )
 
-        return raw_name.strip(), args_dict, call_id
+        return raw_name.strip(), args_dict, call_id, repaired_json
 
     def parse_tool_call(self, raw_call: Mapping[str, Any] | str) -> ParsedToolCall:
         """Validate a single raw tool-call payload against OperatorRegistry schemas."""
-        op_name, args_dict, call_id = self._extract_name_and_args(raw_call)
+        op_name, args_dict, call_id, repaired_json = self._extract_name_and_args(raw_call)
 
         try:
             op_enum = OperatorName(op_name)
@@ -367,6 +542,15 @@ class ToolCallParser:
             if rewritten is not None:
                 op_enum, normalized_args = OperatorName.TYPED_EXPAND, rewritten
 
+        fields_renamed = 0
+        if self.endpoint_aliases:
+            normalized_args, fields_renamed = _unify_endpoint_names(op_enum, normalized_args)
+        hop_vars_filled = 0
+        if self.infer_hop_vars != "off" and self.schema_registry is not None:
+            normalized_args, hop_vars_filled = _fill_missing_hop_vars(
+                op_enum, normalized_args, self.schema_registry, self.infer_hop_vars
+            )
+
         try:
             _, validated_model = self.operator_registry.validate_call(op_enum, normalized_args)
         except ValidationError as exc:
@@ -388,6 +572,10 @@ class ToolCallParser:
             arguments=dumped_args,
             plan_revision=plan_rev,
             raw_tool_call_id=call_id,
+            raw_arguments={k: v for k, v in normalized_args.items() if k != "plan_revision"},
+            json_repaired=repaired_json,
+            fields_renamed=fields_renamed,
+            hop_vars_filled=hop_vars_filled,
         )
 
     def parse_response(

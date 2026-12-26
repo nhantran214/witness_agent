@@ -21,17 +21,20 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from witness_rag.agent.orchestrator import AgentBudgetConfig
+from witness_rag.baselines.ark_agent import ARK_AGENTS, ArkAgentBaseline, ArkGraph
 from witness_rag.baselines.ark_style_agent import ArkStyleAgentBaseline
 from witness_rag.baselines.common import BaselineRunResult
 from witness_rag.baselines.cypherbench_zeroshot import CypherBenchZeroShotBaseline
 from witness_rag.baselines.freeform_cypher import FreeformCypherBaseline
 from witness_rag.baselines.hybrid_rag import HybridRAGBaseline
 from witness_rag.baselines.stark_llm_reranker import StarkLLMRerankerBaseline
+from witness_rag.baselines.stark_protocol import StarkProtocolIndex, StarkProtocolRetriever
 from witness_rag.cache.sqlite_cache import CacheMode, DeterministicSQLiteCache
 from witness_rag.contracts.clauses import QueryRequest
 from witness_rag.contracts.sanitizer import sanitize_object
 from witness_rag.eval.stats import exact_mcnemar_test, paired_randomization_test
 from witness_rag.llm.adapter import LLMAdapter, OpenAICompatibleLLMAdapter, load_models_config
+from witness_rag.llm.hop_vars import HopVarMode
 from witness_rag.runtime.live_graph import open_live_graph
 from witness_rag.runtime.live_runner import (
     GraphComponents,
@@ -56,6 +59,8 @@ MethodName = Literal[
     "vss_llm_reranker",
     "freeform_cypher",
     "ark_style_agent",
+    "ark_agent",
+    "ark_agent_n1",
     "cypherbench_zeroshot",
 ]
 ALL_METHODS: tuple[MethodName, ...] = (
@@ -66,6 +71,8 @@ ALL_METHODS: tuple[MethodName, ...] = (
     "vss_llm_reranker",
     "freeform_cypher",
     "ark_style_agent",
+    "ark_agent",
+    "ark_agent_n1",
     "cypherbench_zeroshot",
 )
 REFERENCE_METHOD: MethodName = "witness_agent"
@@ -78,6 +85,8 @@ APPLICABLE_METHODS: dict[str, tuple[MethodName, ...]] = {
         "hybrid_rag",
         "vss_llm_reranker",
         "ark_style_agent",
+        "ark_agent",
+        "ark_agent_n1",
         "freeform_cypher",
     ),
     "cypherbench": ("witness_agent", "cypherbench_zeroshot", "freeform_cypher"),
@@ -99,12 +108,17 @@ class PhaseASplit(BaseModel):
     num_queries: int | None = Field(default=None, ge=1)
     qa_path: str
     artifacts_dir: str
-    # STaRK: file of query ids (one per line) never sampled, e.g. those used while tuning.
+    # File of query ids (one per line) never sampled, e.g. those used while tuning.
     exclude_query_ids_path: str | None = None
     # Restrict this split to some methods (default: every configured, applicable method).
     methods: tuple[MethodName, ...] | None = None
     # CypherBench: official schema JSON, needed by cypherbench_zeroshot.
     schema_json_path: str | None = None
+    # STaRK: index built by scripts/build_stark_protocol_index.py. When set, bm25 / vss /
+    # hybrid_rag and the reranker's first stage retrieve over the STaRK-paper documents.
+    stark_protocol_index: str | None = None
+    # STaRK: graph files of the ARK port (scripts/build_ark_graph.py); needs stark_protocol_index.
+    ark_graph: str | None = None
 
 
 class PhaseAConfig(BaseModel):
@@ -126,7 +140,7 @@ class PhaseAConfig(BaseModel):
     max_plan_revisions: int = Field(default=2, ge=0)
     max_parse_retries: int = Field(default=2, ge=0)
     max_nodes_touched: int = Field(default=5000, ge=50)
-    max_total_tokens: int = Field(default=32000, ge=1000)
+    max_total_tokens: int = Field(default=160000, ge=1000)
     clause_planning: Literal["default", "llm"] = "llm"
     regime_a_compile_first: bool = True
     # Compile-first prompt lists question spans that are exact node names, with their labels.
@@ -139,9 +153,100 @@ class PhaseAConfig(BaseModel):
     relaxed_empty_ranking: bool = True
     # RANKED_ENTITIES: one LLM call reads the asked-for node type; a final pool of another type
     # is replaced by the trajectory's pools of that type or a typed search (PARTIAL_RELAXED).
-    answer_type_guard: bool = False
+    answer_type_guard: bool = True
     # Two-Tier WitnessRank: "llm_listwise" adds one listwise LLM rerank of the top candidates.
-    witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
+    witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "llm_listwise"
+    # Latency: the answer-type call runs concurrently with clause planning (same prompts).
+    prefetch_answer_type: bool = True
+    # Latency: an AGGREGATE_PROJECT table that would trip the 1-row spot-check shows its sample
+    # row at once; submitting that table then counts as the acknowledgement (no extra turn).
+    inline_spot_check: bool = True
+    # Online query embedder device ("cpu" keeps the GPU for vLLM; "cuda" is ~5x faster).
+    embedder_device: str = "cpu"
+    # Latency group 2 (docs/latency_group2.md): several tool calls per reply, and batch
+    # compaction of old observations once they exceed this many tokens (None = off).
+    multi_tool_calls: bool = False
+    compact_history_tokens: int | None = None
+    # Latency group 4 (docs/latency_group4.md): repair unbalanced tool-call JSON, replay clean
+    # tool calls in the history, hide SUBMIT_WITNESS's unused free-text fields.
+    json_repair: bool = True
+    # Round 11: `target_*` and `dst_*` field names are interchangeable in tool calls.
+    endpoint_aliases: bool = True
+    # Round 11: fill missing hop variables when the schema allows one reading (off|chain|schema).
+    infer_hop_vars: HopVarMode = "off"
+    clean_history: bool = True
+    terse_submit: bool = True
+    # Latency group 5 (docs/latency_group5.md): exact-name anchor searches before the first
+    # agent turn (REGIME_B), no LLM call.
+    pre_ground_anchors: bool = True
+    # Quality step 1 (docs/quality_step1.md): RANKED_ENTITIES answers are completed with
+    # answer-typed 1-hop neighbours of the pinned anchors and nodes the trajectory touched.
+    anchor_completion: bool = True
+    # Completion candidates kept per closure (docs/quality_step1.md; 25 = lossless for ranking).
+    anchor_completion_max: int = 40
+    anchor_completion_two_hop: bool = False
+    anchor_completion_limit: int = 200
+    # Candidates shown to the Tier-2 listwise reranker (llm_listwise mode only).
+    tier2_top_m: int = 40
+    tier2_max_prompt_tokens: int = 8192
+    # Round 2 (docs/plans/2026-12-17-quality-latency-round2-plan.md); all off by default.
+    closure_top_k: int = 40
+    tier2_clause_evidence: bool = True
+    question_search_k: int = 0
+    tier2_focus_top: int = 0
+    gazetteer_anchors: bool = False
+    gazetteer_bound_only: bool = False
+    auto_submit: bool = True
+    stall_stop_after: int = 2
+    close_after_rejection: bool = True
+    drop_sort_key: bool = True
+    answer_shape_checks: bool = True
+    # Round 3 (docs/round3_analysis.md): L1 lean SUBMIT_WITNESS.
+    lean_submit: bool = False
+    # Round 3 L1b: Regime B SUBMIT_WITNESS stops decoding at its unused free-text fields.
+    submit_early_stop: bool = False
+    # Round 3 Q1: anchor type repair (pre-ground the other-typed named node).
+    anchor_type_repair: bool = False
+    auto_submit_b: bool = True
+    distinct_by_node: bool = True
+    ast_repair_v2: bool = True
+    superlative_one: bool = True
+    ast_repair_v3: bool = True
+    ast_repair_v4: bool = True
+    ast_repair_v5: bool = True
+    answer_proof: bool = True
+    ast_exemplars_k: int = Field(default=0, ge=0, le=5)
+    ast_exemplars_dir: str = "artifacts/cb_exemplars"
+    ast_exemplars_shape: bool = False
+    ast_exemplars_min_shape_conf: float = Field(default=0.7, ge=0.0, le=1.0)
+    # Round 9 (docs/round9_notes.md; user OK 23/12): STaRK trajectory exemplars on by default.
+    # CypherBench splits always run with 0 (budget_for_benchmark; Regime A never uses them).
+    traj_exemplars_k: int = Field(default=3, ge=0, le=5)
+    traj_exemplars_dir: str = "artifacts/stark_exemplars"
+    # Round 11 G1 (docs/round11_notes.md): graph-evidence re-sort of the first K ranked answers.
+    # G1 and G2 on since 2026-12-24 (user OK; passed every gate on four LLMs, notes §5).
+    graph_evidence_rerank: int = Field(default=5, ge=0, le=10)
+    # G2: also promote one unranked node that has more question names than the first answer.
+    graph_evidence_candidates: bool = True
+    # Round 10 (docs/round10_notes.md §4-5): schema-grounded HARD/SOFT plan normalisation (P1, P2).
+    # On since 2026-12-24 (user OK; val/train results in §6).
+    plan_semantic_soft: bool = True
+    plan_attr_schema_check: bool = True
+    # Ablation switches (see AgentBudgetConfig); the defaults are the full system.
+    # verifier_gate=False: the agent's first submission is the answer, whatever the verifier says.
+    verifier_gate: bool = True
+    # ast_repair=False: no deterministic rewrite of AGGREGATE_PROJECT (schema errors go back).
+    ast_repair: bool = True
+    disabled_operators: tuple[str, ...] = ()
+    # What the Tier-2 ranking call reads per candidate: its witness, its node alone, or its node
+    # next to the whole exploration trace.
+    tier2_view: Literal["witness", "node", "trace"] = "witness"
+    # reciprocity_lock=False: AUTO/BOTH on a two-way relation matches both stored directions.
+    reciprocity_lock: bool = True
+    # cypherbench_zeroshot runs its query with the limits of its paper (120 s, no plan rules).
+    zeroshot_official_limits: bool = True
+    shape_checks_v2: bool = False
+    schema_path_hints: bool = False
     cache_mode: CacheMode = "read_write"
     cache_db_path: str = "artifacts/cache/phase_a.sqlite"
     run_dir: str = "artifacts/runs/phase_a"
@@ -231,25 +336,37 @@ def paired_comparisons(
 # ---------------------------------------------------------------------------
 
 
+def budget_for_benchmark(budget: AgentBudgetConfig, benchmark: str) -> AgentBudgetConfig:
+    """Switch off what was only validated on the other benchmark.
+
+    STaRK trajectory exemplars run on STaRK only (a CypherBench split never loads the STaRK bank);
+    ast_repair_v5 on CypherBench only.
+    """
+    off: dict[str, Any] = (
+        {"ast_repair_v5": False} if benchmark == "stark" else {"traj_exemplars_k": 0}
+    )
+    return budget.model_copy(update=off)
+
+
 def _load_queries(
     split: PhaseASplit, *, seed: int, limit: int | None, allow_test_eval: bool
 ) -> list[EvalQuery]:
     n = split.num_queries
     if limit:
         n = min(n, limit) if n else limit
+    excluded = (
+        read_query_id_file(Path(split.exclude_query_ids_path))
+        if split.exclude_query_ids_path
+        else frozenset()
+    )
     if split.benchmark == "stark":
-        excluded = (
-            read_query_id_file(Path(split.exclude_query_ids_path))
-            if split.exclude_query_ids_path
-            else frozenset()
-        )
         return load_stark_eval_queries(
             Path(split.qa_path), split=split.split, num_queries=n, seed=seed,
             allow_test_eval=allow_test_eval, exclude_query_ids=excluded,
         )
     return load_cypherbench_eval_queries(
         Path(split.qa_path), graph=split.dataset, num_queries=n, seed=seed,
-        allow_test_eval=allow_test_eval,
+        allow_test_eval=allow_test_eval, exclude_query_ids=excluded,
     )
 
 
@@ -262,7 +379,42 @@ RETRIEVAL_CHANNELS: dict[str, tuple[str, ...]] = {
 RETRIEVAL_TOP_K = 100
 
 
-def _retriever(method: str, comps: GraphComponents) -> HybridRAGBaseline:
+_PROTOCOL_INDEXES: dict[str, StarkProtocolIndex] = {}
+_PROTOCOL_LOCK = threading.Lock()
+
+
+def _protocol_index(path: str) -> StarkProtocolIndex:
+    """Load each STaRK-protocol index once per process (shared read-only by all workers)."""
+    with _PROTOCOL_LOCK:
+        if path not in _PROTOCOL_INDEXES:
+            _PROTOCOL_INDEXES[path] = StarkProtocolIndex(Path(path))
+        return _PROTOCOL_INDEXES[path]
+
+
+_ARK_GRAPHS: dict[tuple[str, str], ArkGraph] = {}
+
+
+def _ark_graph(graph_dir: str, index_dir: str) -> ArkGraph:
+    index = _protocol_index(index_dir)
+    with _PROTOCOL_LOCK:
+        key = (graph_dir, index_dir)
+        if key not in _ARK_GRAPHS:
+            _ARK_GRAPHS[key] = ArkGraph(Path(graph_dir), index)
+        return _ARK_GRAPHS[key]
+
+
+def _retriever(
+    method: str, comps: GraphComponents, split: PhaseASplit | None = None
+) -> HybridRAGBaseline | StarkProtocolRetriever:
+    if split is not None and split.stark_protocol_index:
+        return StarkProtocolRetriever(
+            index=_protocol_index(split.stark_protocol_index),
+            method=method,  # type: ignore[arg-type]
+            db_snapshot_id=comps.db_snapshot_id,
+            embedder=comps.embedder,
+            vector_store=comps.vector_store,
+            top_k=RETRIEVAL_TOP_K,
+        )
     return HybridRAGBaseline(
         client=comps.client,
         schema_registry=comps.registry,
@@ -283,13 +435,16 @@ def _baseline_runner(
     adapter: LLMAdapter,
     cfg: PhaseAConfig,
     split: PhaseASplit | None = None,
+    *,
+    token_counter: Callable[[str], int] | None = None,
+    max_prompt_tokens: int | None = None,
 ) -> Callable[[QueryRequest], BaselineRunResult]:
     if method in RETRIEVAL_CHANNELS:
-        retriever = _retriever(method, comps)
+        retriever = _retriever(method, comps, split)
         return lambda req: retriever.run(req)
     if method == "vss_llm_reranker":
         reranker = StarkLLMRerankerBaseline(
-            vss=_retriever("vss", comps),
+            vss=_retriever("vss", comps, split),
             llm_adapter=adapter,
             client=comps.client,
             compiler=comps.compiler,
@@ -307,6 +462,7 @@ def _baseline_runner(
             db_snapshot_id=comps.db_snapshot_id,
             schema_json_path=Path(split.schema_json_path),
             cache_mode=cfg.cache_mode,
+            official_limits=cfg.zeroshot_official_limits,
         )
         return lambda req: zeroshot.run(req, seed=cfg.seed)
     if method == "freeform_cypher":
@@ -332,6 +488,20 @@ def _baseline_runner(
             cache_mode=cfg.cache_mode,
         )
         return lambda req: ark.run(req, n_trajectories=cfg.n_trajectories, seed=cfg.seed)
+    if method in ("ark_agent", "ark_agent_n1"):
+        if split is None or not split.stark_protocol_index or not split.ark_graph:
+            raise ValueError(f"{method} needs `stark_protocol_index` and `ark_graph` on the split")
+        ark_port = ArkAgentBaseline(
+            adapter,
+            _ark_graph(split.ark_graph, split.stark_protocol_index),
+            db_snapshot_id=comps.db_snapshot_id,
+            cache_mode=cfg.cache_mode,
+            token_counter=token_counter,
+            max_prompt_tokens=max_prompt_tokens,
+            baseline_name=method,
+        )
+        n_agents = 1 if method == "ark_agent_n1" else ARK_AGENTS
+        return lambda req: ark_port.run(req, n_agents=n_agents, seed=cfg.seed)
     raise ValueError(f"Not a baseline: {method}")
 
 
@@ -419,12 +589,15 @@ def read_outcomes(path: Path) -> list[QueryOutcome]:
     return out
 
 
-def _prepare_outcomes(path: Path, *, resume: bool) -> set[tuple[str, str, str]]:
-    """Keys (split, method, query_id) already done; crashed rows are dropped and re-run."""
+def _prepare_outcomes(
+    path: Path, *, resume: bool, rerun: Callable[[QueryOutcome], bool] = lambda o: True
+) -> set[tuple[str, str, str]]:
+    """Keys (split, method, query_id) already done. Crashed rows this run covers (`rerun`) are
+    dropped and re-run; those of other splits or methods stay in the file, still not done."""
     if not resume:
         path.unlink(missing_ok=True)
         return set()
-    kept = [o for o in read_outcomes(path) if o.status not in ERROR_STATUSES]
+    kept = [o for o in read_outcomes(path) if o.status not in ERROR_STATUSES or not rerun(o)]
     if path.exists():
         path.write_text(
             "".join(
@@ -432,7 +605,7 @@ def _prepare_outcomes(path: Path, *, resume: bool) -> set[tuple[str, str, str]]:
             ),
             encoding="utf-8",
         )
-    return {(o.split, o.method, o.query_id) for o in kept}
+    return {(o.split, o.method, o.query_id) for o in kept if o.status not in ERROR_STATUSES}
 
 
 def run_phase_a(
@@ -453,7 +626,12 @@ def run_phase_a(
     run_dir = Path(cfg.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     outcomes_path, traces_path = run_dir / "outcomes.jsonl", run_dir / "traces.jsonl"
-    done = _prepare_outcomes(outcomes_path, resume=resume)
+    wanted = tuple(methods) if methods else cfg.methods
+    splits = [s for s in cfg.splits if not split_names or s.name in split_names]
+    covered = {s.name for s in splits}
+    done = _prepare_outcomes(
+        outcomes_path, resume=resume, rerun=lambda o: o.split in covered and o.method in wanted
+    )
     if not resume:
         traces_path.unlink(missing_ok=True)
 
@@ -473,12 +651,65 @@ def run_phase_a(
         relaxed_empty_ranking=cfg.relaxed_empty_ranking,
         answer_type_guard=cfg.answer_type_guard,
         witness_rerank_mode=cfg.witness_rerank_mode,
+        prefetch_answer_type=cfg.prefetch_answer_type,
+        inline_spot_check=cfg.inline_spot_check,
+        multi_tool_calls=cfg.multi_tool_calls,
+        compact_history_tokens=cfg.compact_history_tokens,
+        json_repair=cfg.json_repair,
+        endpoint_aliases=cfg.endpoint_aliases,
+        infer_hop_vars=cfg.infer_hop_vars,
+        clean_history=cfg.clean_history,
+        terse_submit=cfg.terse_submit,
+        pre_ground_anchors=cfg.pre_ground_anchors,
+        anchor_completion=cfg.anchor_completion,
+        anchor_completion_max=cfg.anchor_completion_max,
+        anchor_completion_two_hop=cfg.anchor_completion_two_hop,
+        anchor_completion_limit=cfg.anchor_completion_limit,
+        tier2_top_m=cfg.tier2_top_m,
+        tier2_max_prompt_tokens=cfg.tier2_max_prompt_tokens,
+        closure_top_k=cfg.closure_top_k,
+        tier2_clause_evidence=cfg.tier2_clause_evidence,
+        question_search_k=cfg.question_search_k,
+        tier2_focus_top=cfg.tier2_focus_top,
+        gazetteer_anchors=cfg.gazetteer_anchors,
+        gazetteer_bound_only=cfg.gazetteer_bound_only,
+        auto_submit=cfg.auto_submit,
+        stall_stop_after=cfg.stall_stop_after,
+        close_after_rejection=cfg.close_after_rejection,
+        drop_sort_key=cfg.drop_sort_key,
+        answer_shape_checks=cfg.answer_shape_checks,
+        lean_submit=cfg.lean_submit,
+        submit_early_stop=cfg.submit_early_stop,
+        anchor_type_repair=cfg.anchor_type_repair,
+        auto_submit_b=cfg.auto_submit_b,
+        distinct_by_node=cfg.distinct_by_node,
+        ast_repair_v2=cfg.ast_repair_v2,
+        superlative_one=cfg.superlative_one,
+        ast_repair_v3=cfg.ast_repair_v3,
+        ast_repair_v4=cfg.ast_repair_v4,
+        ast_repair_v5=cfg.ast_repair_v5,
+        answer_proof=cfg.answer_proof,
+        ast_exemplars_k=cfg.ast_exemplars_k,
+        ast_exemplars_dir=cfg.ast_exemplars_dir,
+        ast_exemplars_shape=cfg.ast_exemplars_shape,
+        ast_exemplars_min_shape_conf=cfg.ast_exemplars_min_shape_conf,
+        traj_exemplars_k=cfg.traj_exemplars_k,
+        graph_evidence_rerank=cfg.graph_evidence_rerank,
+        graph_evidence_candidates=cfg.graph_evidence_candidates,
+        traj_exemplars_dir=cfg.traj_exemplars_dir,
+        plan_semantic_soft=cfg.plan_semantic_soft,
+        plan_attr_schema_check=cfg.plan_attr_schema_check,
+        shape_checks_v2=cfg.shape_checks_v2,
+        schema_path_hints=cfg.schema_path_hints,
+        verifier_gate=cfg.verifier_gate,
+        ast_repair=cfg.ast_repair,
+        disabled_operators=cfg.disabled_operators,
+        tier2_view=cfg.tier2_view,
+        reciprocity_lock=cfg.reciprocity_lock,
     )
     max_prompt_tokens, token_counter = prompt_budget_for(profile)
     token_counter = _locked_counter(token_counter)
     budget = budget.model_copy(update={"max_prompt_tokens": max_prompt_tokens})
-    wanted = tuple(methods) if methods else cfg.methods
-    splits = [s for s in cfg.splits if not split_names or s.name in split_names]
     with ExitStack() as stack:
         cache = DeterministicSQLiteCache(Path(cfg.cache_db_path))
         stack.callback(cache.close)
@@ -504,7 +735,8 @@ def run_phase_a(
             if not any(todo.values()):
                 continue
             with open_live_graph(
-                split.graph_profile, Path(split.artifacts_dir), allow_test_eval=allow_test_eval
+                split.graph_profile, Path(split.artifacts_dir), allow_test_eval=allow_test_eval,
+                embedder_device=cfg.embedder_device,
             ) as raw_comps:
                 comps = _thread_safe(raw_comps) if cfg.workers > 1 else raw_comps
                 for method in split_methods:
@@ -521,7 +753,7 @@ def run_phase_a(
                                 comps,
                                 chunk,
                                 llm_adapter=adapter,
-                                budget=budget,
+                                budget=budget_for_benchmark(budget, split.benchmark),
                                 split_name=split.name,
                                 seed=cfg.seed,
                                 cache_mode=cfg.cache_mode,
@@ -529,6 +761,7 @@ def run_phase_a(
                                 outcomes_jsonl=outcomes_path,
                                 traces_jsonl=traces_path,
                                 token_counter=token_counter,
+                                current_graph=split.graph_profile.removeprefix("cypherbench_"),
                             )
 
                         _run_parallel(todo[method], cfg.workers, _agent_chunk)
@@ -542,7 +775,11 @@ def run_phase_a(
                         ) -> list[QueryOutcome]:
                             return run_baseline_on_queries(
                                 method,
-                                _baseline_runner(method, comps, adapter, cfg, split),
+                                _baseline_runner(
+                                    method, comps, adapter, cfg, split,
+                                    token_counter=token_counter,
+                                    max_prompt_tokens=max_prompt_tokens,
+                                ),
                                 chunk,
                                 split_name=split.name,
                                 outcomes_jsonl=outcomes_path,
@@ -579,6 +816,57 @@ def write_summary(
         "relaxed_empty_ranking": cfg.relaxed_empty_ranking,
         "answer_type_guard": cfg.answer_type_guard,
         "witness_rerank_mode": cfg.witness_rerank_mode,
+        "prefetch_answer_type": cfg.prefetch_answer_type,
+        "inline_spot_check": cfg.inline_spot_check,
+        "embedder_device": cfg.embedder_device,
+        "multi_tool_calls": cfg.multi_tool_calls,
+        "compact_history_tokens": cfg.compact_history_tokens,
+        "json_repair": cfg.json_repair,
+        "endpoint_aliases": cfg.endpoint_aliases,
+        "infer_hop_vars": cfg.infer_hop_vars,
+        "clean_history": cfg.clean_history,
+        "terse_submit": cfg.terse_submit,
+        "pre_ground_anchors": cfg.pre_ground_anchors,
+        "anchor_completion": cfg.anchor_completion,
+        "anchor_completion_max": cfg.anchor_completion_max,
+        "anchor_completion_two_hop": cfg.anchor_completion_two_hop,
+        "anchor_completion_limit": cfg.anchor_completion_limit,
+        "tier2_top_m": cfg.tier2_top_m,
+        "tier2_max_prompt_tokens": cfg.tier2_max_prompt_tokens,
+        "closure_top_k": cfg.closure_top_k,
+        "tier2_clause_evidence": cfg.tier2_clause_evidence,
+        "question_search_k": cfg.question_search_k,
+        "tier2_focus_top": cfg.tier2_focus_top,
+        "gazetteer_anchors": cfg.gazetteer_anchors,
+        "gazetteer_bound_only": cfg.gazetteer_bound_only,
+        "auto_submit": cfg.auto_submit,
+        "stall_stop_after": cfg.stall_stop_after,
+        "close_after_rejection": cfg.close_after_rejection,
+        "drop_sort_key": cfg.drop_sort_key,
+        "answer_shape_checks": cfg.answer_shape_checks,
+        "lean_submit": cfg.lean_submit,
+        "submit_early_stop": cfg.submit_early_stop,
+        "anchor_type_repair": cfg.anchor_type_repair,
+        "auto_submit_b": cfg.auto_submit_b,
+        "distinct_by_node": cfg.distinct_by_node,
+        "ast_repair_v2": cfg.ast_repair_v2,
+        "superlative_one": cfg.superlative_one,
+        "ast_repair_v3": cfg.ast_repair_v3,
+        "ast_repair_v4": cfg.ast_repair_v4,
+        "ast_repair_v5": cfg.ast_repair_v5,
+        "answer_proof": cfg.answer_proof,
+        "ast_exemplars_k": cfg.ast_exemplars_k,
+        "ast_exemplars_dir": cfg.ast_exemplars_dir,
+        "ast_exemplars_shape": cfg.ast_exemplars_shape,
+        "ast_exemplars_min_shape_conf": cfg.ast_exemplars_min_shape_conf,
+        "traj_exemplars_k": cfg.traj_exemplars_k,
+        "graph_evidence_rerank": cfg.graph_evidence_rerank,
+        "graph_evidence_candidates": cfg.graph_evidence_candidates,
+        "traj_exemplars_dir": cfg.traj_exemplars_dir,
+        "plan_semantic_soft": cfg.plan_semantic_soft,
+        "plan_attr_schema_check": cfg.plan_attr_schema_check,
+        "shape_checks_v2": cfg.shape_checks_v2,
+        "schema_path_hints": cfg.schema_path_hints,
         "limit_per_split": limit_per_split,
         "metrics": summarize_outcomes(all_outcomes),
         "paired_comparisons": paired_comparisons(all_outcomes),

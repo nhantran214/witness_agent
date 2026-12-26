@@ -1,0 +1,43 @@
+# Round 11 ast_repair_v5 on CypherBench dev (docs/round11_notes.md §6). r11v5_q14_base plus the flag, on a copy of its LLM cache.
+# Code frozen in artifacts/ab_src/r11v5. Chain: scripts/r11v5.sh.
+experiment_name: r11v5_q14_v5
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 51
+embedder_device: cuda
+workers: 4
+cache_mode: read_write
+ast_repair_v5: true
+cache_db_path: artifacts/cache/r11v5_q14_v5.sqlite
+run_dir: artifacts/runs/r11v5_q14_v5
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: cypherbench_art_dev
+  benchmark: cypherbench
+  dataset: art
+  split: dev
+  graph_profile: cypherbench_art
+  num_queries: 400
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_art
+  exclude_query_ids_path: configs/query_sets/cypherbench_art_dev_r11b_exclude.txt
+- name: cypherbench_soccer_dev
+  benchmark: cypherbench
+  dataset: soccer
+  split: dev
+  graph_profile: cypherbench_soccer
+  num_queries: 400
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_soccer
+  exclude_query_ids_path: configs/query_sets/cypherbench_soccer_dev_r11b_exclude.txt
+- name: cypherbench_terrorist_attack_dev
+  benchmark: cypherbench
+  dataset: terrorist_attack
+  split: dev
+  graph_profile: cypherbench_terrorist_attack
+  num_queries: 142
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_terrorist_attack
+  exclude_query_ids_path: configs/query_sets/cypherbench_terrorist_attack_dev_r11b_exclude.txt

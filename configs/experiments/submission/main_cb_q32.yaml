@@ -1,0 +1,109 @@
+# Written by scripts/make_submission_configs.py.
+experiment_name: sub_main_cb_q32
+model_profile: qwen3_14b_awq
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+n_trajectories: 1
+max_steps: 10
+max_verifier_rejections: 2
+max_plan_revisions: 2
+max_parse_retries: 2
+max_nodes_touched: 5000
+max_total_tokens: 160000
+clause_planning: llm
+regime_a_compile_first: true
+mention_grounding: true
+answer_shaping: true
+question_rank_scoring: true
+relaxed_empty_ranking: true
+witness_rerank_mode: llm_listwise
+answer_type_guard: true
+prefetch_answer_type: true
+inline_spot_check: true
+embedder_device: cuda
+json_repair: true
+clean_history: true
+terse_submit: true
+anchor_completion: true
+anchor_completion_max: 40
+closure_top_k: 40
+tier2_top_m: 40
+tier2_clause_evidence: true
+close_after_rejection: true
+stall_stop_after: 2
+auto_submit: true
+drop_sort_key: true
+answer_shape_checks: true
+distinct_by_node: true
+auto_submit_b: true
+ast_repair_v2: true
+superlative_one: true
+schema_path_hints: false
+ast_repair_v3: true
+ast_repair_v4: true
+tier2_max_prompt_tokens: 8192
+ast_repair_v5: true
+cache_mode: read_write
+cache_db_path: artifacts/cache/sub_main_cb_q32.sqlite
+run_dir: artifacts/runs/sub_main_cb_q32
+vllm_bin: .venv-vllm/bin/vllm
+workers: 2
+splits:
+- name: cypherbench_company_test
+  benchmark: cypherbench
+  dataset: company
+  split: test
+  graph_profile: cypherbench_company
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/test.json
+  artifacts_dir: artifacts/cypherbench_company
+  schema_json_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/graphs/schemas/company_schema.json
+- name: cypherbench_fictional_character_test
+  benchmark: cypherbench
+  dataset: fictional_character
+  split: test
+  graph_profile: cypherbench_fictional_character
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/test.json
+  artifacts_dir: artifacts/cypherbench_fictional_character
+  schema_json_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/graphs/schemas/fictional_character_schema.json
+- name: cypherbench_flight_accident_test
+  benchmark: cypherbench
+  dataset: flight_accident
+  split: test
+  graph_profile: cypherbench_flight_accident
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/test.json
+  artifacts_dir: artifacts/cypherbench_flight_accident
+  schema_json_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/graphs/schemas/flight_accident_schema.json
+- name: cypherbench_geography_test
+  benchmark: cypherbench
+  dataset: geography
+  split: test
+  graph_profile: cypherbench_geography
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/test.json
+  artifacts_dir: artifacts/cypherbench_geography
+  schema_json_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/graphs/schemas/geography_schema.json
+- name: cypherbench_movie_test
+  benchmark: cypherbench
+  dataset: movie
+  split: test
+  graph_profile: cypherbench_movie
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/test.json
+  artifacts_dir: artifacts/cypherbench_movie
+  schema_json_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/graphs/schemas/movie_schema.json
+- name: cypherbench_nba_test
+  benchmark: cypherbench
+  dataset: nba
+  split: test
+  graph_profile: cypherbench_nba
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/test.json
+  artifacts_dir: artifacts/cypherbench_nba
+  schema_json_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/graphs/schemas/nba_schema.json
+- name: cypherbench_politics_test
+  benchmark: cypherbench
+  dataset: politics
+  split: test
+  graph_profile: cypherbench_politics
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/test.json
+  artifacts_dir: artifacts/cypherbench_politics
+  schema_json_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/graphs/schemas/politics_schema.json

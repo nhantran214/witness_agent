@@ -79,7 +79,12 @@ def prompt_budget_for(
     def _count(text: str) -> int:
         return len(tokenizer.encode(text, add_special_tokens=False))
 
-    return profile.max_model_len - profile.max_tokens - PROMPT_TEMPLATE_MARGIN, _count
+    margin = (
+        PROMPT_TEMPLATE_MARGIN
+        if profile.prompt_template_margin is None
+        else profile.prompt_template_margin
+    )
+    return profile.max_model_len - profile.max_tokens - margin, _count
 
 
 @dataclass(frozen=True)
@@ -166,8 +171,11 @@ def run_agent_on_queries(
     outcomes_jsonl: Path | None = None,
     traces_jsonl: Path | None = None,
     token_counter: Callable[[str], int] | None = None,
+    current_graph: str | None = None,
 ) -> list[QueryOutcome]:
-    """Run the verifier-gated agent once per query; never aborts the whole set on one failure."""
+    """Run the verifier-gated agent once per query; never aborts the whole set on one failure.
+
+    `current_graph` (CypherBench graph name) keeps round-8 AST exemplars off this graph."""
     executor = OperatorExecutor(
         components.client,
         components.registry,
@@ -176,15 +184,28 @@ def run_agent_on_queries(
         embedder=components.embedder,
         review_sidecar=components.review_sidecar,
     )
+    executor.distinct_by_node = budget.distinct_by_node
+    executor.ast_repair_v2 = budget.ast_repair_v2
+    executor.superlative_one = budget.superlative_one
+    executor.ast_repair_v3 = budget.ast_repair_v3
+    executor.ast_repair_v4 = budget.ast_repair_v4
+    executor.ast_repair_v5 = budget.ast_repair_v5
+    executor.ast_repair = budget.ast_repair
+    components.registry.reciprocity_lock = budget.reciprocity_lock
     orchestrator = WitnessAgentOrchestrator(
         llm_adapter=llm_adapter,
         executor=executor,
-        verifier=ClauseVerifier(components.registry, max_rejections=max_verifier_rejections),
+        verifier=ClauseVerifier(
+            components.registry, max_rejections=max_verifier_rejections,
+            answer_shape_checks=budget.answer_shape_checks,
+            shape_checks_v2=budget.shape_checks_v2,
+        ),
         schema_registry=components.registry,
         db_snapshot_id=components.db_snapshot_id,
         budget=budget,
         cache_mode=cache_mode,
         token_counter=token_counter,
+        current_graph=current_graph,
     )
     for path in (outcomes_jsonl, traces_jsonl):
         if path is not None:

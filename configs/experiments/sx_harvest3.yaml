@@ -1,0 +1,34 @@
+# Round 10 (docs/round10_notes.md): STaRK trajectory harvest, batch 3 - every train question not in batches 1+2
+# (sx_harvest, sx_harvest2), with the current STaRK defaults incl. traj_exemplars_k 3 over the round-9 bank
+# (artifacts/stark_exemplars, built only from batches 1+2, so no question sees itself). Runs with hit@1 = 1 and
+# an own witness become exemplars of bank v2 (artifacts/stark_exemplars_v2). User OK 23/12.
+# Code frozen in artifacts/ab_src/sx_harvest3. Chain: scripts/sx_harvest3.sh.
+experiment_name: sx_harvest3
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 44
+embedder_device: cuda
+workers: 2
+cache_mode: read_write
+cache_db_path: artifacts/cache/sx_harvest3.sqlite
+run_dir: artifacts/runs/sx_harvest3
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: stark_prime_train
+  benchmark: stark
+  dataset: prime
+  split: train
+  graph_profile: stark_prime
+  num_queries: null
+  exclude_query_ids_path: configs/query_sets/stark_prime_train_sxh12_exclude.txt
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+traj_exemplars_k: 3
+traj_exemplars_dir: artifacts/stark_exemplars
+# Pinned 2026-12-24: the round-10 plan flags became the default; this experiment ran without.
+plan_semantic_soft: false
+plan_attr_schema_check: false
+graph_evidence_rerank: 0
+graph_evidence_candidates: false

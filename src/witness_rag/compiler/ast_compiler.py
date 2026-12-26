@@ -11,9 +11,22 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from witness_rag.compiler.sandbox import escape_lucene_query
 from witness_rag.contracts.clauses import DomainId, EntityRef
+from witness_rag.contracts.proof import (
+    Aggregate,
+    ColumnPredicate,
+    Comparison,
+    EdgePattern,
+    ExecutedQuery,
+    MatchGroup,
+    OutputColumn,
+    PatternTest,
+    Predicate,
+    SortKey,
+)
 from witness_rag.neo4j.schema_registry import (
     DirectionDecision,
     SchemaRepairError,
@@ -55,6 +68,10 @@ class PropertyFilter(BaseModel):
     op: FilterOp = "="
     value: Any = None
     is_date: bool = False
+    # Round 6 (ast_repair_v3): also true when the property is missing (`(r.end_year >= $p OR
+    # r.end_year IS NULL)`, an interval still open). Set only by repairs: hidden from the tool
+    # schema and from dumps, so model prompts and recorded arguments are unchanged.
+    or_null: SkipJsonSchema[bool] = Field(default=False, exclude=True)
 
     @field_validator("op", mode="before")
     @classmethod
@@ -115,6 +132,21 @@ class AbsenceConstraintSpec(BaseModel):
     edge_filters: tuple[PropertyFilter, ...] = Field(default=())
 
 
+CompareOp = Literal["GREATER", "LESS", "DIFFERENCE", "EQUAL"]
+
+
+# 'Which had more deaths, A or B' (GREATER: the name of the larger), 'which is shorter' (LESS),
+# 'how many more deaths in A than B' / 'difference in P between A and B' (DIFFERENCE: A.P - B.P),
+# 'do A and B have the same P' (EQUAL: true/false). Two named root_label nodes in question order.
+# No docstring: it would be copied into the tool schema (COMPILE_FIRST_GUIDANCE explains it).
+class CompareSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    names: tuple[str, ...] = Field(min_length=2, max_length=2)
+    prop: str = Field(min_length=1)
+    op: CompareOp
+
+
 class AggregatePlanSpec(BaseModel):
     """Structured Regime A / AGGREGATE_PROJECT AST specification for PSJS-safe compilation."""
 
@@ -140,11 +172,17 @@ class AggregatePlanSpec(BaseModel):
     sort_dir: Literal["ASC", "DESC"] = "DESC"
     limit: int | None = Field(default=None, ge=1, le=5000)
     distinct_entity: bool = True
+    # With distinct_entity and no aggregate: "value" = one row per distinct projected value
+    # (RETURN DISTINCT n.name); "node" = one row per distinct projected node (WITH DISTINCT n
+    # RETURN n.name), so two paintings both named "Landscape" are two rows (round 3 Q4).
+    distinct_rows: Literal["value", "node"] = "value"
     is_union_plan: bool = False
     # Hops from the root are alternatives ('either A or B' over different relations): the root
     # qualifies when ANY hop pattern exists. Only root properties can be projected.
     match_any: bool = False
     chained_aggregations: bool = False
+    # Two named root-label nodes compared on one property (root_filters/hops/agg unused).
+    compare: CompareSpec | None = None
     bound_clause_ids: tuple[str, ...] = Field(default=())
 
 
@@ -162,6 +200,12 @@ def element_id_seed(var: str, label_part: str, p_eids: str) -> str:
 def unique_ids(ids: Sequence[str]) -> list[str]:
     """De-duplicate ids preserving order (UNWIND would otherwise duplicate rows)."""
     return list(dict.fromkeys(ids))
+
+
+def _empty_group(labels: dict[str, str], *, optional: bool = False) -> dict[str, Any]:
+    """Fields of a `MatchGroup` still being filled."""
+    return {"node_labels": labels, "edges": [], "where": [], "id_in": {}, "id_less": [],
+            "optional": optional}
 
 
 @dataclass(frozen=True)
@@ -192,6 +236,14 @@ class CompiledQuery:
     # (label, property, value) of every node equality / IN filter; an entity named by such a
     # filter is bound exactly like an EntityRef.
     equality_bindings: tuple[tuple[str, str, Any], ...] = ()
+    # AGGREGATE_PROJECT: the resolved query (recorded in the artifact), the text of its MATCH /
+    # WHERE / UNWIND part, and the pattern and WHERE of each `match_any` alternative. The
+    # witness is read back with exactly this text (`witness.answer_proof`).
+    query: ExecutedQuery | None = None
+    match_text: str = ""
+    alternative_texts: tuple[tuple[str, str], ...] = ()
+    # What the executor changed in the model's plan before this query ran.
+    repairs: tuple[str, ...] = ()
 
 
 class _ParamBuilder:
@@ -272,8 +324,24 @@ class AstCypherCompiler:
         if flt.op == "ANY_IN_LIST":
             return f"ANY(x IN {lhs} WHERE x IN {pval})"
         if flt.op == "IN":
-            return f"{lhs} IN {pval}"
-        return f"{lhs} {_CYPHER_COMPARISON.get(flt.op, flt.op)} {rhs}"
+            expr = f"{lhs} IN {pval}"
+        else:
+            expr = f"{lhs} {_CYPHER_COMPARISON.get(flt.op, flt.op)} {rhs}"
+        return f"({expr} OR {lhs} IS NULL)" if flt.or_null else expr
+
+    def _predicates(
+        self, var: str, filters: Sequence[PropertyFilter], *, label: str | None = None,
+        rel_type: str | None = None,
+    ) -> tuple[Predicate, ...]:
+        """`filters` as recorded in an ExecutedQuery (same resolution as `_compile_filter`)."""
+        return tuple(
+            Predicate(
+                var=var,
+                prop=self.registry.resolve_property(f.prop, label=label, rel_type=rel_type),
+                op=f.op, value=f.value, is_date=f.is_date, or_null=f.or_null,
+            )
+            for f in filters
+        )
 
     def compile_node_hydrate_by_element_ids(
         self,
@@ -882,6 +950,8 @@ class AstCypherCompiler:
         - Multi-stage plans (`UNION`, `HAVING`, `chained_aggregations`) explicitly set
           `psjs_fallback_mode=True` while preserving exact `EX`.
         """
+        if spec.compare is not None:
+            return self._compile_comparison(spec, spec.compare)
         pb = _ParamBuilder()
         did_col = escape_cypher_identifier(self.domain_id_prop)
         norm_root_lbl = self.registry.resolve_label(spec.root_label)
@@ -952,12 +1022,20 @@ class AstCypherCompiler:
         ]
         binding_clause: dict[str, int] = {spec.root_var: 0}
         root_preds = clauses[0][2]
+        # The same clauses for the artifact: [labels, edges, predicates, id sets, id order].
+        recorded: list[dict[str, Any]] = [_empty_group({spec.root_var: norm_root_lbl})]
+        any_of: list[PatternTest] = []
+        absent: list[PatternTest] = []
+        alternative_texts: list[tuple[str, str]] = []
 
         if spec.root_entity_ref is not None:
             active_refs.append(spec.root_entity_ref)
             anchored_vars.add(spec.root_var)
             root_preds.append(
                 f"{spec.root_var}.{did_col} = {pb.add(spec.root_entity_ref.domain_id)}"
+            )
+            recorded[0]["where"].append(
+                self._id_predicate(spec.root_var, spec.root_entity_ref.domain_id)
             )
         elif spec.root_element_ids:
             anchored_vars.add(spec.root_var)
@@ -969,16 +1047,21 @@ class AstCypherCompiler:
                 False,
             )
             root_preds.append(f"elementId({spec.root_var}) = {seed_var}")
+            recorded[0]["id_in"][spec.root_var] = tuple(unique_ids(spec.root_element_ids))
 
         for flt in spec.root_filters:
             root_preds.append(self._compile_filter(spec.root_var, flt, pb, label=norm_root_lbl))
         note_equalities(norm_root_lbl, spec.root_filters)
+        recorded[0]["where"].extend(
+            self._predicates(spec.root_var, spec.root_filters, label=norm_root_lbl)
+        )
 
         # All mandatory hops share ONE MATCH clause, so (as in gold Cypher patterns) two hops
         # never reuse the same relationship: 'X that share a Y with Z' excludes Z itself. A hop
         # whose node is aggregated keeps its own clause so the aggregate sees every neighbour.
         group_idx: int | None = None
         any_alternatives: list[str] = []
+        grouped_vars = {gb.split(".", 1)[0] for gb in spec.group_by}
         for hop, dst_lbl in zip(spec.hops, hop_dst_labels, strict=True):
             nr = self.registry.resolve_rel(hop.rel_type)
             active_rels.append(nr)
@@ -1014,12 +1097,27 @@ class AstCypherCompiler:
             for df in hop.dst_filters:
                 hop_preds.append(self._compile_filter(hop.dst_var, df, pb, label=dst_lbl))
             note_equalities(dst_lbl, hop.dst_filters)
+            hop_edge = EdgePattern(
+                src=hop.src_var, rel=hop.rel_var, tgt=hop.dst_var, rel_type=nr,
+                direction=dec.direction, tgt_label=dst_lbl,
+            )
+            hop_where = (
+                *(
+                    (self._id_predicate(hop.dst_var, hop.dst_entity_ref.domain_id),)
+                    if hop.dst_entity_ref is not None else ()
+                ),
+                *self._predicates(hop.rel_var, hop.edge_filters, rel_type=nr),
+                *self._predicates(hop.dst_var, hop.dst_filters, label=dst_lbl),
+            )
 
             if spec.match_any:
                 inner = f" WHERE {' AND '.join(hop_preds)}" if hop_preds else ""
                 any_alternatives.append(f"EXISTS {{ MATCH {pattern}{inner} }}")
+                any_of.append(PatternTest(edge=hop_edge, where=hop_where))
+                alternative_texts.append((pattern, inner))
                 continue
 
+            id_less: list[tuple[str, str]] = []
             # Unanchored symmetric pair counting -> insert symmetry-breaking elementId(a) < b.
             if (
                 dec.is_same_label_symmetric
@@ -1029,6 +1127,7 @@ class AstCypherCompiler:
                 and spec.agg_fn in ("COUNT", "COUNT_DISTINCT")
             ):
                 hop_preds.append(f"elementId({hop.src_var}) < elementId({hop.dst_var})")
+                id_less.append((hop.src_var, hop.dst_var))
                 symmetry_breaking = True
 
             # The counted leaf gets its own MATCH so the aggregate sees every neighbour; a
@@ -1039,8 +1138,23 @@ class AstCypherCompiler:
                 and len(spec.hops) > 1
                 and not any(h.src_var == hop.dst_var for h in spec.hops)
             )
+            # 'X in Germany and how many terrorists each': a per-group COUNT of an unfiltered
+            # leaf keeps groups with no such neighbour (count 0), as Cypher's OPTIONAL MATCH.
+            optional = hop.optional or (
+                counted
+                and spec.agg_fn in ("COUNT", "COUNT_DISTINCT")
+                and hop.src_var in grouped_vars
+                and not hop.dst_filters
+                and not hop.edge_filters
+                and hop.dst_entity_ref is None
+            )
+            if optional and not hop.optional:
+                warnings.append(
+                    f"counted {hop.dst_var} per {hop.src_var} is OPTIONAL MATCH so groups "
+                    "with none count 0"
+                )
             joinable = (
-                not hop.optional
+                not optional
                 and not counted
                 and group_idx is not None
                 and binding_clause.get(hop.src_var, 0) <= group_idx
@@ -1051,11 +1165,15 @@ class AstCypherCompiler:
                 clauses[group_idx][2].extend(hop_preds)
                 hop_idx = group_idx
             else:
-                kw = "OPTIONAL MATCH" if hop.optional else "MATCH"
-                clauses.append((kw, [pattern], hop_preds, hop.optional))
+                kw = "OPTIONAL MATCH" if optional else "MATCH"
+                clauses.append((kw, [pattern], hop_preds, optional))
                 hop_idx = len(clauses) - 1
-                if group_idx is None and not hop.optional and not counted:
+                recorded.append(_empty_group({}, optional=optional))
+                if group_idx is None and not optional and not counted:
                     group_idx = hop_idx
+            recorded[hop_idx]["edges"].append(hop_edge)
+            recorded[hop_idx]["where"].extend(hop_where)
+            recorded[hop_idx]["id_less"].extend(id_less)
             binding_clause.setdefault(hop.dst_var, hop_idx)
             binding_clause.setdefault(hop.rel_var, hop_idx)
 
@@ -1098,6 +1216,23 @@ class AstCypherCompiler:
             for ef in abs_c.edge_filters:
                 inner_conds.append(self._compile_filter("rf", ef, pb, rel_type=nr))
             inner_where = f" WHERE {' AND '.join(inner_conds)}" if inner_conds else ""
+            ref = abs_c.forbidden_target_entity_ref
+            absent.append(
+                PatternTest(
+                    edge=EdgePattern(
+                        src=abs_c.src_var, rel="rf", tgt="f", rel_type=nr,
+                        direction=dec.direction, tgt_label=tgt_lbl,
+                    ),
+                    where=(
+                        *((self._id_predicate("f", ref.domain_id),) if ref is not None else ()),
+                        *self._predicates("rf", abs_c.edge_filters, rel_type=nr),
+                    ),
+                    target_ids=(
+                        tuple(abs_c.forbidden_target_element_ids)
+                        if ref is None and abs_c.forbidden_target_element_ids else None
+                    ),
+                )
+            )
             # Negation filters rows at the clause that binds its source variable.
             clauses[binding_clause.get(abs_c.src_var, 0)][2].append(
                 f"NOT EXISTS {{ MATCH ({abs_c.src_var}){r_pat}(f{tgt_lbl_part}){inner_where} }}"
@@ -1126,6 +1261,8 @@ class AstCypherCompiler:
                 f"UNWIND {target_var}.{escape_cypher_identifier(uprop)} AS unwind_item"
             )
 
+        match_text = " ".join(parts)
+
         uses_distinct = False
         if spec.distinct_entity and not spec.group_by and spec.agg_fn is None:
             uses_distinct = True
@@ -1133,14 +1270,19 @@ class AstCypherCompiler:
         if spec.unwind_prop:
             bound_vars.add("unwind_item")
 
+        columns: list[OutputColumn] = []
+
         def projection_item(name: str) -> str:
             if "." in name:
                 vname, pname = name.split(".", 1)
                 vprop = self.registry.resolve_property(pname, label=var_labels.get(vname))
+                columns.append(OutputColumn(name=f"{vname}_{vprop}", var=vname, prop=vprop))
                 return f"{vname}.{escape_cypher_identifier(vprop)} AS {vname}_{vprop}"
             if name in bound_vars:
+                columns.append(OutputColumn(name=name, var=name))
                 return name
             tprop = self.registry.resolve_property(name, label=var_labels.get(target_var))
+            columns.append(OutputColumn(name=tprop, var=target_var, prop=tprop))
             return (
                 f"{target_var}.{escape_cypher_identifier(tprop)} "
                 f"AS {escape_cypher_identifier(tprop)}"
@@ -1149,9 +1291,11 @@ class AstCypherCompiler:
         # Build projection / aggregation items.
         ret_items: list[str] = [projection_item(gb) for gb in spec.group_by]
 
+        aggregate: Aggregate | None = None
         if spec.agg_fn is not None:
             assert agg_target is not None
             agg_expr_inner = agg_target
+            agg_read: str | None = None
             if spec.agg_prop:
                 aprop = self.registry.resolve_property(
                     spec.agg_prop, label=var_labels.get(agg_target)
@@ -1162,6 +1306,7 @@ class AstCypherCompiler:
                     and aprop in self._identity_props()
                 ):
                     agg_expr_inner = f"{agg_target}.{escape_cypher_identifier(aprop)}"
+                    agg_read = aprop
 
             if spec.agg_fn == "COUNT_DISTINCT":
                 agg_call = f"count(DISTINCT {agg_expr_inner})"
@@ -1176,11 +1321,24 @@ class AstCypherCompiler:
             else:
                 agg_call = f"{spec.agg_fn.lower()}({agg_expr_inner})"
             ret_items.append(f"{agg_call} AS {escape_cypher_identifier(spec.agg_alias)}")
+            aggregate = Aggregate(
+                fn=spec.agg_fn, name=spec.agg_alias, var=agg_target, prop=agg_read,
+                distinct=spec.agg_fn == "COUNT_DISTINCT"
+                or (spec.agg_fn == "COUNT" and spec.distinct_entity),
+            )
         elif spec.return_fields:
             ret_items.extend(projection_item(rf) for rf in spec.return_fields)
         else:
             ret_items.append(f"{target_var}.{did_col} AS domain_id")
+            columns.append(
+                OutputColumn(name="domain_id", var=target_var, prop=self.domain_id_prop)
+            )
 
+        distinct: Literal["value", "node", "none"] = (
+            "value" if uses_distinct and spec.agg_fn is None and not spec.having_filters
+            else "none"
+        )
+        row_vars: tuple[str, ...] = ()
         if spec.having_filters:
             # HAVING requires WITH after aggregation -> explicit psjs_fallback_mode=True.
             parts.append("WITH " + ", ".join(ret_items))
@@ -1193,32 +1351,79 @@ class AstCypherCompiler:
             parts.append("WHERE " + " AND ".join(having_conds))
             alias_names = [item.split(" AS ")[-1].strip() for item in ret_items]
             parts.append("RETURN " + ", ".join(alias_names))
+        elif (
+            spec.distinct_rows == "node"
+            and spec.distinct_entity
+            and uses_distinct
+            and spec.agg_fn is None
+            and not spec.group_by
+            and not spec.unwind_prop
+        ):
+            # One row per distinct combination of the nodes the answer projects (and sorts by).
+            node_vars = [
+                rf.split(".", 1)[0] if "." in rf else (rf if rf in bound_vars else target_var)
+                for rf in spec.return_fields
+            ] or [target_var]
+            if spec.sort_by and "." in spec.sort_by:
+                node_vars.append(spec.sort_by.split(".", 1)[0])
+            keep = [escape_cypher_identifier(v) for v in dict.fromkeys(node_vars)]
+            distinct, row_vars = "node", tuple(dict.fromkeys(node_vars))
+            parts.append("WITH DISTINCT " + ", ".join(keep))
+            parts.append("RETURN " + ", ".join(ret_items))
         else:
             dist_kw = "DISTINCT " if (uses_distinct and spec.agg_fn is None) else ""
             parts.append(f"RETURN {dist_kw}" + ", ".join(ret_items))
 
+        sort: SortKey | None = None
         if spec.sort_by:
+            down = spec.sort_dir == "DESC"
             output_aliases = {
                 item.rsplit(" AS ", 1)[-1].strip().strip("`") for item in ret_items
             }
             if "." not in spec.sort_by:
                 if spec.sort_by in output_aliases or spec.sort_by in bound_vars:
                     sort_expr = escape_cypher_identifier(spec.sort_by)
+                    sort = (
+                        SortKey(column=spec.sort_by, descending=down)
+                        if spec.sort_by in output_aliases
+                        else SortKey(var=spec.sort_by, descending=down)
+                    )
                 else:
                     tprop = self.registry.resolve_property(
                         spec.sort_by, label=var_labels.get(target_var)
                     )
                     sort_expr = f"{target_var}.{escape_cypher_identifier(tprop)}"
+                    sort = SortKey(var=target_var, prop=tprop, descending=down)
             else:
                 svar, sprop = spec.sort_by.split(".", 1)
-                esc_sprop = escape_cypher_identifier(self.registry.resolve_property(sprop))
-                sort_expr = f"{svar}.{esc_sprop}"
+                rprop = self.registry.resolve_property(sprop)
+                sort_expr = f"{svar}.{escape_cypher_identifier(rprop)}"
+                sort = SortKey(var=svar, prop=rprop, descending=down)
             parts.append(f"ORDER BY {sort_expr} {spec.sort_dir}")
         if spec.limit is not None:
             parts.append(f"LIMIT {pb.add(int(spec.limit))}")
 
         cypher = " ".join(parts)
+        query = ExecutedQuery(
+            groups=tuple(MatchGroup(**g) for g in recorded),
+            any_of=tuple(any_of),
+            absent=tuple(absent),
+            unwind=(target_var, uprop) if spec.unwind_prop else None,
+            columns=tuple(columns),
+            aggregate=aggregate,
+            distinct=distinct,
+            row_vars=row_vars,
+            having=tuple(
+                ColumnPredicate(column=h.prop, op=h.op, value=h.value)
+                for h in spec.having_filters
+            ),
+            sort=sort,
+            limit=spec.limit,
+        )
         return CompiledQuery(
+            query=query,
+            match_text=match_text,
+            alternative_texts=tuple(alternative_texts),
             cypher=cypher,
             params=pb.params,
             compilation_mode="REGIME_A_FALLBACK" if psjs_fallback else "REGIME_A_PSJS",
@@ -1250,6 +1455,56 @@ class AstCypherCompiler:
             ),
             equality_bindings=tuple(equality_bindings),
         )
+
+    def _compile_comparison(self, spec: AggregatePlanSpec, cmp: CompareSpec) -> CompiledQuery:
+        """One property of two named nodes, as one `answer` row.
+
+        `MATCH (n:L) WHERE n.name IN [A, B]` binds both nodes in the MATCH prefix (PSJS captures
+        exactly the two compared nodes); the WITH then picks each side by name. A disconnected
+        `MATCH (a:L), (b:L)` would be a CartesianProduct the sandbox rejects whenever `name` has
+        no index (estimated rows = label size squared, observed 3570 on CypherBench).
+        """
+        pb = _ParamBuilder()
+        label = self.registry.resolve_label(spec.root_label)
+        prop = escape_cypher_identifier(self.registry.resolve_property(cmp.prop, label=label))
+        name = escape_cypher_identifier("name")
+        n, a, b = spec.root_var, f"{spec.root_var}_a", f"{spec.root_var}_b"
+        pa, pb_ = pb.add(cmp.names[0]), pb.add(cmp.names[1])
+        left, right = f"{a}.{prop}", f"{b}.{prop}"
+        expr = {
+            "DIFFERENCE": f"{left} - {right}",
+            "EQUAL": f"{left} = {right}",
+            "GREATER": f"CASE WHEN {left} > {right} THEN {a}.{name} ELSE {b}.{name} END",
+            "LESS": f"CASE WHEN {left} < {right} THEN {a}.{name} ELSE {b}.{name} END",
+        }[cmp.op]
+        cypher = (
+            f"MATCH ({n}:{escape_cypher_identifier(label)}) WHERE {n}.{name} IN [{pa}, {pb_}] "
+            f"WITH collect({n}) AS pair "
+            f"WITH [x IN pair WHERE x.{name} = {pa}][0] AS {a}, "
+            f"[x IN pair WHERE x.{name} = {pb_}][0] AS {b} "
+            f"WHERE {a} IS NOT NULL AND {b} IS NOT NULL "
+            f"RETURN {expr} AS answer"
+        )
+        return CompiledQuery(
+            query=ExecutedQuery(
+                compare=Comparison(
+                    label=label, names=(cmp.names[0], cmp.names[1]),
+                    prop=self.registry.resolve_property(cmp.prop, label=label), op=cmp.op,
+                )
+            ),
+            cypher=cypher,
+            params=pb.params,
+            compilation_mode="REGIME_A_PSJS",
+            bound_clause_ids=spec.bound_clause_ids,
+            active_label_pairs=(),
+            has_aggregation=True,
+            has_attribute_filter=True,
+            has_value_filter=True,
+            equality_bindings=tuple((label, "name", v) for v in cmp.names),
+        )
+
+    def _id_predicate(self, var: str, domain_id: DomainId) -> Predicate:
+        return Predicate(var=var, prop=self.domain_id_prop, op="=", value=domain_id)
 
     def _identity_props(self) -> frozenset[str]:
         """Properties that identify an entity rather than describe it."""

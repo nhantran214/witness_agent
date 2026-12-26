@@ -1,216 +1,237 @@
-# witness-lpg-rag
+# WitnessAgent
 
-Witness agent truy xuất trên đồ thị tri thức dạng labeled property graph (Neo4j). README này hướng dẫn:
+Code for the paper *WitnessAgent: Verifiable Question Answering over Property Graphs with Typed
+Operators and Minimal Why-Provenance Witnesses*.
 
-1. chuẩn bị môi trường;
-2. chạy đánh giá đầy đủ trên STaRK và CypherBench;
-3. đọc bảng thống kê;
-4. chọn LLM để so với số liệu đã công bố.
+WitnessAgent answers questions over a Neo4j labeled property graph. The LLM writes a clause plan and
+calls typed operators; it never writes Cypher. Every answer comes with a completion status and a
+witness (why-provenance for exact answers, a clause cover for ranked ones) that can be checked
+without the LLM.
 
-## 1. Chuẩn bị
+## Repository layout
 
-| Thành phần | Ghi chú |
-|---|---|
-| `.venv/` | Môi trường Python của dự án: `pip install -e .` cộng thêm các gói dev. |
-| `.venv-vllm/` | vLLM, cài tách riêng để không xung đột torch. Chỉ cần khi chạy model local. |
-| Docker | Image Neo4j `witness-lpg-neo4j:2026.10.2-community` (xem `docker/`). |
-| GPU | Đã kiểm tra trên RTX 5070 Ti 16 GB với `Qwen/Qwen3-14B-AWQ`. |
-| `.env` | Chép từ `.env.example`. Bí mật chỉ nằm ở đây, file đã được gitignore. |
+```
+src/witness_rag/        the system
+  agent/                  agent loop, clause plan, verifier gate
+  operators/, compiler/   typed operators, Cypher compiler, read-only sandbox
+  witness/                WitnessClose (Regime A / B), WitnessRank, evidence levels
+  baselines/              BM25, VSS, hybrid, LLM reranker, ARK, zero-shot / free-form Cypher
+  eval/                   STaRK and CypherBench scoring
+  runtime/                experiment runner
+configs/
+  models.yaml             LLM profiles (local vLLM and API)
+  neo4j_profiles.yaml     graphs and pinned dataset commits
+  experiments/submission/ one config per run reported in the paper
+  query_sets/             question id lists (held-out sets)
+scripts/                run, ingest, analysis and paper scripts
+docker/                 Neo4j image and compose file
+paper/                  LaTeX source of the paper
+tests/                  unit tests
+```
 
-Trong `.env`, điền `NEO4J_AUTH` (dạng `user/password`) và `VLLM_API_KEY` (chuỗi ngẫu nhiên). Các key API như `OPENAI_API_KEY` và `OPENROUTER_API_KEY` để trống cho tới khi có. `run_all.sh` sẽ từ chối chạy model API nếu key còn trống.
+## Setup
 
-Không bao giờ truyền mật khẩu qua dòng lệnh. Các script tự nạp `.env`; khi gọi Python trực tiếp, dùng `set -a; . ./.env; set +a`.
+### Environment
 
-### Dữ liệu và đồ thị
+```bash
+python -m venv .venv && .venv/bin/pip install -e .[dev]
+python -m venv .venv-vllm && .venv-vllm/bin/pip install vllm      # separate venv for the local LLM server
+docker build -f docker/Dockerfile.neo4j-community -t witness-lpg-neo4j:2026.10.2-community docker/
+cp .env.example .env        # set NEO4J_AUTH=user/password and VLLM_API_KEY=<any string>
+```
 
-Dữ liệu được ghim theo commit Hugging Face (xem `configs/neo4j_profiles.yaml`):
-
-- STaRK `snap-stanford/stark@88269e2`
-- CypherBench `megagonlabs/cypherbench@fd80c26`
-
-Mỗi đồ thị được nạp một lần thành volume Neo4j chỉ đọc, kèm chỉ mục vector:
+Scripts read secrets from `.env`. When calling Python directly, load it first:
 
 ```bash
 set -a; . ./.env; set +a
-SHA=fd80c26a9f5447e4c9ba952cc70575544117306c
-R=data/raw/cypherbench/$SHA
-for g in company fictional_character flight_accident geography movie nba politics; do
+export PATH=$PWD/.venv-vllm/bin:$PATH     # vLLM needs its ninja on PATH
+```
+
+Tested with vLLM 0.32 (CUDA 12.9) on one NVIDIA RTX 5880 Ada (48 GB). Local models are listed in
+`configs/models.yaml`; the runner starts and stops vLLM itself (`--start-vllm`).
+
+### Data
+
+Both datasets are pinned to a Hugging Face commit:
+
+```bash
+STARK=88269e23e90587f99476c5dd74e235a0877e69be
+CB=fd80c26a9f5447e4c9ba952cc70575544117306c
+
+huggingface-cli download snap-stanford/stark --repo-type dataset --revision $STARK \
+  --include "skb/prime/processed.zip" "qa/prime/*" --local-dir data/raw/stark/$STARK
+unzip data/raw/stark/$STARK/skb/prime/processed.zip -d data/raw/stark/$STARK/skb/prime/processed_x
+
+huggingface-cli download megagonlabs/cypherbench --repo-type dataset --revision $CB \
+  --local-dir data/raw/cypherbench/$CB
+```
+
+### Graphs
+
+Each graph is loaded once into a read-only Neo4j volume with its vector index. Before a volume is
+sealed, every gold query is re-executed and compared with the released answer.
+
+```bash
+R=data/raw/stark/$STARK
+.venv/bin/python scripts/ingest_graph.py --graph stark_prime \
+  --input-dir $R/skb/prime/processed_x/processed --qa-path $R/qa/prime \
+  --artifacts-dir artifacts/stark_prime --commit-sha $STARK
+
+R=data/raw/cypherbench/$CB
+for g in company fictional_character flight_accident geography movie nba politics art soccer; do
   .venv/bin/python scripts/ingest_graph.py --graph cypherbench_$g \
     --input-dir $R/graphs/simplekg/${g}_simplekg.json \
     --schema-json $R/graphs/schemas/${g}_schema.json \
-    --qa-path $R/test.json --artifacts-dir artifacts/cypherbench_$g --commit-sha $SHA
+    --qa-path $R/test.json --artifacts-dir artifacts/cypherbench_$g --commit-sha $CB \
+    --max-parity-failures 10
 done
 ```
 
-Trước khi niêm phong (seal) volume, cổng parity chạy lại mọi truy vấn gold và chỉ in số đếm, không in nội dung câu hỏi test. `nba` có 1/270 câu mà truy vấn gold chạy lại cho kết quả khác đáp án phát hành, nên được nạp với `--max-parity-failures 1`. Mọi phương pháp đều được chấm theo đáp án phát hành (`answer_json`).
+The seven test graphs are used for the main results; `art` and `soccer` are used for the clean
+(never-inspected) question set.
 
-STaRK-PRIME (`artifacts/stark_prime`) đã được nạp sẵn.
-
-## 2. Chạy đánh giá đầy đủ
-
-```bash
-./run_all.sh --benchmark stark       --model qwen3_14b_awq   # STaRK-PRIME test
-./run_all.sh --benchmark cypherbench --model qwen3_14b_awq   # CypherBench test, 7 đồ thị
-./run_all.sh --benchmark all         --model qwen3_14b_awq   # cả hai, lần lượt
-```
-
-| Tùy chọn | Ý nghĩa |
-|---|---|
-| `--model <profile>` | Một profile trong `configs/models.yaml`. Model local thì vLLM tự bật và tắt; model API cần key trong `.env`. |
-| `--workers N` | Số câu chạy song song cho mỗi phương pháp. Mặc định là 2, khớp `--max-num-seqs 2` của vLLM. |
-| `--limit N` | Chỉ lấy N câu mỗi split, dùng để smoke test. |
-| `--methods m1 m2` | Chỉ chạy một số phương pháp. |
-| `--fresh` | Xóa kết quả cũ của thư mục chạy. Mặc định là chạy tiếp. |
-| `--run-tag TAG` | Hậu tố tên thư mục chạy. Mặc định là tên profile. |
-
-Mọi lượt chạy đều **chạy tiếp được**. Gọi lại đúng lệnh cũ thì các câu đã xong được bỏ qua, còn câu bị lỗi (vLLM hoặc Neo4j sập) được chạy lại. Lượt chạy tự dừng sau 8 câu lỗi liên tiếp, để không ghi hàng nghìn điểm 0.
-
-Kết quả của mỗi lượt nằm trong `artifacts/runs/full_<benchmark>_<tag>/`:
-
-| File | Nội dung |
-|---|---|
-| `outcomes.jsonl` | Một dòng mỗi (câu, phương pháp): điểm, trạng thái, token, thời gian. |
-| `traces.jsonl` | Toàn bộ quỹ đạo của witness agent. |
-| `summary.json` | Chỉ số và kiểm định so cặp. |
-| `run_meta.json` | Model, config, commit. |
-| `run.log`, `vllm.log` | Log. |
-
-Muốn chạy với một config tự viết, gọi trực tiếp:
+### Baseline and exemplar indexes
 
 ```bash
-.venv/bin/python scripts/run_phase_a.py --config <yaml> --start-vllm \
-  [--allow-test-eval] [--resume] [--model-profile P] [--run-dir D] [--workers N] \
-  [--splits S ..] [--methods M ..] [--limit-per-split N]
+P=data/raw/stark/$STARK/skb/prime/processed_x/processed
+# Document index of the STaRK paper, used by bm25 / vss / hybrid_rag / vss_llm_reranker (~45 min on GPU)
+.venv/bin/python scripts/build_stark_protocol_index.py --processed-dir $P \
+  --out-dir artifacts/stark_prime/stark_protocol --commit-sha $STARK
+# Graph files behind the tools of the ARK baseline
+.venv/bin/python scripts/build_ark_graph.py --processed-dir $P --out-dir artifacts/stark_prime/ark_graph
 ```
 
-### Phương pháp được so sánh (cùng backbone LLM)
-
-| Benchmark | Phương pháp | Mô tả |
-|---|---|---|
-| STaRK | `witness_agent` | Phương pháp của dự án. |
-| | `bm25` | BM25 (Lucene) trên tên và văn bản của nút. Baseline BM25 của paper STaRK. |
-| | `vss` | Truy xuất dense bằng Qwen3-Embedding-0.6B, thay cho ada-002 trong baseline VSS. |
-| | `hybrid_rag` | BM25 + dense, gộp bằng RRF. |
-| | `vss_llm_reranker` | LLM reranker của paper STaRK: VSS top-20, mỗi ứng viên được LLM chấm điểm theo prompt gốc. Chạy trên tập con chính thức test-0.1 (280 câu), đúng giao thức của paper. |
-| | `ark_style_agent` | Cài lại ARK (agent khám phá KG theo chiều rộng và chiều sâu). |
-| | `freeform_cypher` | Text-to-Cypher tự sửa lỗi. |
-| CypherBench | `witness_agent` | Phương pháp của dự án. |
-| | `cypherbench_zeroshot` | Baseline chính thức của CypherBench: đúng prompt, chuỗi schema và một lần gọi như `zero_shot_nl2cypher.py`. EX so sánh trực tiếp được với Table 3 của paper. |
-| | `freeform_cypher` | Zero-shot cộng vòng tự sửa lỗi khi truy vấn báo lỗi. |
-
-Những điểm khác với code gốc, cần ghi trong paper:
-
-- VSS dùng Qwen3-Embedding thay cho ada-002.
-- Tài liệu đưa vào reranker gồm văn bản tối đa 1.500 ký tự và tối đa 10 hàng xóm cho mỗi quan hệ.
-- CypherBench chạy qua sandbox chỉ đọc, timeout 15 giây; paper dùng 120 giây.
-
-### Thời gian ước tính với Qwen3-14B-AWQ trên 16 GB, 2 worker
-
-Ước tính dựa trên các lượt chạy val 300 câu:
-
-- **STaRK-PRIME test, 2.801 câu:**
-  - witness khoảng 8–10 giờ;
-  - ark khoảng 5 giờ;
-  - freeform khoảng 1 giờ;
-  - reranker trên 280 câu khoảng 40 phút;
-  - BM25, VSS, hybrid mỗi phương pháp dưới 15 phút.
-- **CypherBench test, 2.348 câu:** khoảng 6–10 giờ.
-
-## 3. Bảng thống kê
+The STaRK configuration retrieves three solved trajectories as in-context examples
+(`traj_exemplars_k: 3`). The bank is built from runs on the STaRK **train** split:
 
 ```bash
-.venv/bin/python scripts/collect_results.py            # mọi lượt trong artifacts/runs
-.venv/bin/python scripts/collect_results.py --runs 'artifacts/runs/full_*'
+for c in sx_harvest sx_harvest2; do
+  .venv/bin/python scripts/run_phase_a.py --config configs/experiments/$c.yaml \
+    --run-dir artifacts/runs/$c --start-vllm --resume
+done
+.venv/bin/python scripts/build_stark_traj_bank.py --run artifacts/runs/sx_harvest \
+  --run artifacts/runs/sx_harvest2 --out artifacts/stark_exemplars
 ```
 
-Script ghi ra `results/RESULTS.md` và `results/results.csv`. `run_all.sh` tự gọi script này sau mỗi benchmark; gọi tay lúc đang chạy cũng được, khi đó script báo kết quả tạm thời.
+## Reproducing the experiments
 
-Mỗi lượt × split × phương pháp có các cột:
+Every run in the paper has one config in `configs/experiments/submission/`. Run a config with:
 
-- n;
-- hit@1 hoặc EX, kèm CI 95% Wilson;
-- hit@5, R@20;
-- MRR, kèm CI 95% bootstrap;
-- so cặp với `witness_agent` trên các câu chung: McNemar exact (`+a/-b` là số câu chỉ witness đúng / chỉ baseline đúng), randomization test trên MRR;
-- số câu lỗi, prompt token mỗi câu, giây mỗi câu.
+```bash
+run() {   # run CONFIG_NAME MODEL_PROFILE WORKERS
+  .venv/bin/python scripts/run_phase_a.py --config configs/experiments/submission/$1.yaml \
+    --model-profile $2 --workers $3 --allow-test-eval --start-vllm --resume
+}
+run main_stark_q14 qwen3_14b_awq_ab 2
+```
 
-Hai dòng gộp:
+Runs resume: calling the same command again skips finished questions and re-runs failed ones.
+Results go to `artifacts/runs/sub_<name>/` (`outcomes.jsonl`, `traces.jsonl`, `summary.json`).
+LLM responses are cached in `artifacts/cache/sub_<name>.sqlite`, so a rerun replays the same
+trajectories. Profiles ending in `_ab` and `_par` serve the same model and differ only in GPU memory
+and the number of parallel requests; `_ab` with 2 workers is used for the timings in the paper.
 
-- **CypherBench `ALL (micro)`:** EX trên toàn bộ 2.348 câu, như Table 3 của paper.
-- **STaRK `@ test-0.1`:** mọi phương pháp trên tập con 280 câu, để so với reranker và các số đã công bố trên tập 10%.
+Add `--limit-per-split 5` for a smoke test.
 
-## 4. Chọn LLM để so với số liệu đã công bố
+### Run list
 
-Muốn so trực tiếp với một con số đã công bố, phải dùng cùng backbone với paper đó. Mỗi model chạy là một lệnh `run_all.sh --model <profile>`.
-
-| Profile | Mục đích | Số liệu công bố để đối chiếu | Key |
+| Paper | Config | Profile | Workers |
 |---|---|---|---|
-| `qwen3_14b_awq` (local) | Mọi so sánh cùng backbone ở trên. Không có số công bố cùng model. | — | không cần |
-| `gpt-4.1` | STaRK: so trực tiếp với ARK, backbone chính của ARK. | ARK PRIME hit@1 48.20 / R@20 69.46 / MRR 57.68 | `OPENAI_API_KEY` |
-| `gpt-4o` | STaRK: ARK-GPT-4o, KAR, 4StepFocus | ARK-GPT-4o PRIME 36.01 / 60.13 / 46.44; KAR PRIME 30.35 / 50.81 / 39.22 | `OPENAI_API_KEY` |
-| `gpt-4o-2024-08-06` | CypherBench, đúng snapshot của paper | EX 60.18 | `OPENAI_API_KEY` |
-| `gpt-4o-mini` | CypherBench, model rẻ | EX 31.43 | `OPENAI_API_KEY` |
-| `qwen2.5-72b` (OpenRouter) | CypherBench, open-weight | EX 41.87 | `OPENROUTER_API_KEY` |
-| `gpt-oss-120b` (OpenRouter) | STaRK: AF-Retriever, kết quả open-weight mạnh nhất | AF-Retriever PRIME hit@1 46.2 / MRR 54.0 | `OPENROUTER_API_KEY` |
+| Main results, Qwen3-14B | `main_stark_q14`, `main_cb_q14` | `qwen3_14b_awq_ab` | 2 |
+| Main results, Qwen3-32B | `main_stark_q32`, `main_cb_q32` | `qwen3_32b_awq_ab` | 4 |
+| Main results, Llama-3.1-8B | `main_stark_l8`, `main_cb_l8` | `llama3_1_8b_ab` | 4 |
+| Main results, gpt-oss-20b | `main_stark_g20`, `main_cb_g20` | `gpt_oss_20b_ab` | 4 |
+| CypherBench zero-shot baseline | `zs_q14`, `zs_q32`, `zs_l8`, `zs_g20` | as for the main runs, but `qwen3_14b_awq_par` for 14B | 4 |
+| ARK baseline (1,000 STaRK questions) | `ark_q14`, `ark_l8`, `ark_q32` | as for the main runs, but `qwen3_14b_awq_par` for 14B | 4 |
+| ARK port check (STaRK val, Qwen3-8B) | `ark_val_q8` | `qwen3_8b_awq_par` | 4 |
+| Other baselines, gpt-oss-20b | `base_stark_g20`, `base_cb_g20` | `gpt_oss_20b_ab` | 4 |
+| Clean question set | `clean_stark_q14`, `clean_cb_q14` | `qwen3_14b_awq_par` | 4 |
+| No in-context examples | `noex_stark_q14` | `qwen3_14b_awq_par` | 4 |
+| Ablations | `abl_stark_*`, `abl_cb_*` | `qwen3_14b_awq_par` | 4 |
 
-Đề xuất thứ tự chạy:
+The same-backbone STaRK baselines for Qwen3 and Llama (BM25, VSS, hybrid, LLM reranker, free-form
+Cypher) come from the full test configs:
 
-1. **Qwen3-14B local:** cả hai benchmark, cho bảng so sánh cùng backbone.
-2. **`gpt-4.1` trên STaRK:** chạy thử khoảng 100 câu val trước. Đây là phép so trực tiếp quan trọng nhất cho STaRK.
-3. **`gpt-4o-2024-08-06` trên CypherBench:** `cypherbench_zeroshot` cần tái tạo được khoảng 60 EX; sau đó so witness trên cùng model.
-4. **Nếu muốn có kết quả open-weight:** `qwen2.5-72b` (CypherBench) và `gpt-oss-120b` (STaRK).
+```bash
+./run_all.sh --benchmark all --model qwen3_14b_awq     # also qwen3_32b_awq, llama3_1_8b
+```
 
-Lưu ý:
+**Ablations.** Each ablation config is the main config with one setting changed. Copy the cache of
+the main run first, so that every LLM call before the ablated component is replayed:
 
-- Các profile API đã khai báo nhưng chưa chạy thử.
-- Hai profile OpenRouter phụ thuộc vào việc nhà cung cấp hỗ trợ `tools` và `response_format`.
-- Claude 3.5 Sonnet (CypherBench EX 61.58) và Claude 3 Opus/Sonnet (AvaTaR, HybGRAG) đã bị Anthropic ngừng phục vụ, nên không tái tạo được đúng backbone.
+```bash
+for a in configs/experiments/submission/abl_stark_*.yaml; do
+  n=$(basename $a .yaml); cp -n artifacts/cache/sub_main_stark_q14.sqlite artifacts/cache/sub_$n.sqlite
+  run $n qwen3_14b_awq_par 4
+done
+for a in configs/experiments/submission/abl_cb_*.yaml; do
+  n=$(basename $a .yaml); cp -n artifacts/cache/sub_main_cb_q14.sqlite artifacts/cache/sub_$n.sqlite
+  run $n qwen3_14b_awq_par 4
+done
+```
 
-### Số liệu đã công bố (tham khảo)
+The configs are written by `scripts/make_submission_configs.py`, which also lists the settings each
+ablation changes.
 
-**STaRK, tập test đầy đủ trừ khi ghi chú.** Bốn cột là hit@1 / hit@5 / R@20 / MRR, đơn vị %:
+**API models.** The main configs run with any profile in `configs/models.yaml`. Put the key in
+`.env` (`OPENAI_API_KEY`, or the variable named by the profile's `api_key_env`) and drop
+`--start-vllm`:
 
-| Phương pháp | Backbone | Huấn luyện? | PRIME | Nguồn |
-|---|---|---|---|---|
-| BM25 | — | không | 12.75 / 27.92 / 31.25 / 19.84 | STaRK, arXiv 2404.13207 |
-| ada-002 (VSS) | — | không | 12.63 / 31.49 / 36.00 / 21.41 | STaRK |
-| multi-ada-002 | — | không | 15.10 / 33.56 / 38.05 / 23.49 | STaRK |
-| GPT-4 reranker (test-0.1) | GPT-4 | không | 18.28 / 37.28 / 34.05 / 26.55 | STaRK |
-| KAR | GPT-4o | không | 30.35 / 49.30 / 50.81 / 39.22 | arXiv 2410.13765 |
-| HybGRAG | Claude 3 Sonnet | không | 28.56 / 41.38 / 43.58 / 34.49 | arXiv 2412.16311 |
-| MoR | Llama-3.2-3B | có | 36.41 / 60.01 / 63.48 / 46.92 | arXiv 2502.20317 |
-| mFAR | — | có | 40.0 / 65.9 / 72.6 / 52.0 | arXiv 2410.20056 |
-| AF-Retriever | GPT-OSS-120B | không | 46.2 / 63.7 / – / 54.0 | arXiv 2505.09246 |
-| ARK | GPT-4.1 | không | 48.20 / 69.57 / 69.46 / 57.68 | arXiv 2601.13969 |
-| ARK (distilled) | Qwen3-8B | có | 31.87 / 51.10 / 57.22 / 41.08 | arXiv 2601.13969 |
+```bash
+.venv/bin/python scripts/run_phase_a.py --config configs/experiments/submission/main_stark_q14.yaml \
+  --model-profile gpt-4.1 --workers 4 --allow-test-eval --resume \
+  --run-dir artifacts/runs/sub_main_stark_gpt41
+```
 
-**CypherBench, test, zero-shot** (arXiv 2412.18702, Table 3). Chỉ số là EX:
+**Backbone diagnostic** (why the 8B backbone fails; design in `docs/backbone_diagnostic.md`):
 
-| Model | EX |
-|---|---|
-| claude3.5-sonnet | 61.58 |
-| gpt-4o (2024-08-06) | 60.18 |
-| qwen2.5-72b | 41.87 |
-| gemini1.5-pro | 39.95 |
-| llama3.1-70b | 38.84 |
-| gpt-4o-mini | 31.43 |
-| llama3.1-8b | 18.82 |
+```bash
+./run_all.sh --benchmark diag --model <qwen3_32b_awq|qwen3_8b_awq|llama3_1_8b_constrained|qwen3_14b_awq_constrained>
+.venv/bin/python scripts/analyze_backbone_diagnostic.py
+```
 
-CypherGuard (arXiv 2610.41755), cùng tập 2.348 câu:
+## Tables, figures and checks
 
-| Model | Zero-shot EX | Có CypherGuard |
-|---|---|---|
-| gpt-5.4-mini | 63.42 | 88.50 |
-| claude-sonnet-4.6 | 71.76 | 94.68 |
+All of these read stored runs only; they make no LLM calls.
 
-## 5. Quy tắc dữ liệu
+```bash
+export PYTHONPATH=src
+# Numbers quoted in the paper for one backbone (main, status, evidence, cost)
+.venv/bin/python scripts/paper_evidence/current_version_numbers.py q14 artifacts/paper_evidence/q14.json
+# Results table of every run with CIs and paired tests -> results/RESULTS.md, results/results.csv
+.venv/bin/python scripts/collect_results.py --runs 'artifacts/runs/sub_*'
+# Independent checker, levels 1-3, on every test artifact (boots each graph read-only)
+.venv/bin/python scripts/paper_evidence/check_test_artifacts.py artifacts/paper_evidence/checker.jsonl \
+  sub_main_stark_q14 sub_main_cb_q14
+# Risky constructs in the Cypher written by the text-to-Cypher baselines (safety table)
+.venv/bin/python scripts/paper_evidence/baseline_cypher_risk.py artifacts/paper_evidence/baseline_cypher_risk.json
+# Evidence figures (selective accuracy, witness size)
+.venv/bin/python scripts/paper_evidence/extract_witness_evidence.py artifacts/paper_evidence/rows <run> [<run> ...]
+.venv/bin/python scripts/paper_evidence/make_evidence_figures.py artifacts/paper_evidence/q14.json paper/figures
+# Diagrams (architecture, flow, real witnesses), with .drawio sources
+.venv/bin/python paper/figures/make_figures.py
+```
 
-- Split test (STaRK `test` và `test-0.1`, 7 đồ thị test của CypherBench) chỉ chạy khi có `--allow-test-eval`. `run_all.sh` bật cờ này vì nó dành cho lượt đo cuối cùng.
-- **Không tinh chỉnh dựa trên lỗi ở tập test.**
-- Phát triển chỉ dùng val/dev. `configs/query_sets/stark_prime_val_tuned.txt` liệt kê các câu val đã dùng để tinh chỉnh; `configs/experiments/phase_a_stark_fresh300.yaml` là tập val giữ riêng, cũng không được dùng để tinh chỉnh.
-- Cache LLM (`artifacts/cache/phase_a.sqlite`) phát lại các prompt giống hệt, nên chạy lại cho cùng quỹ đạo.
+Build the paper:
 
-## 6. Kiểm thử
+```bash
+cd paper && tectonic main.tex
+```
+
+### Checking the evidence of an answer
+
+```bash
+.venv/bin/python scripts/check_artifact.py artifacts/runs/sub_main_cb_q14/traces.jsonl [--query-id ID]
+.venv/bin/python scripts/check_artifact.py artifacts/runs/sub_main_cb_q14/traces.jsonl --bolt bolt://127.0.0.1:7687
+```
+
+Without `--bolt` the checker verifies that each answer follows from the recorded nodes and edges
+(level 1). With `--bolt` it also checks them against the graph (levels 2 and 3). Each artifact has an
+`evidence_level`: `PROVEN`, `COVERED`, `PARTIAL`, `EMPTY`, `TEXT_ONLY` or `NONE`. A checked artifact
+shows that the answer follows from the query that ran, not that the question was understood
+correctly.
+
+## Tests
 
 ```bash
 .venv/bin/python -m pytest tests -q

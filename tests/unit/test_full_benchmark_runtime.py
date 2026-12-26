@@ -88,13 +88,13 @@ class _RowsClient:
         return _Res()
 
 
-def _zeroshot(tmp_path: Path, reply: str, client: _RowsClient) -> Any:
+def _zeroshot(tmp_path: Path, reply: str, client: _RowsClient, **kw: Any) -> Any:
     schema_path = tmp_path / "nba_schema.json"
     schema_path.write_text(json.dumps(_SCHEMA))
     llm = DeterministicMockLLMAdapter(script=[reply], model_id="mock")
     base = CypherBenchZeroShotBaseline(
         llm_adapter=llm, client=client,  # type: ignore[arg-type]
-        db_snapshot_id="snap", schema_json_path=schema_path,
+        db_snapshot_id="snap", schema_json_path=schema_path, **kw,
     )
     return base.run(_request("Which teams?")), llm
 
@@ -109,6 +109,22 @@ def test_zeroshot_sends_the_official_prompt_once_and_returns_rows(tmp_path: Path
     assert prompt.startswith("Translate the question to Cypher query")
     assert prompt.endswith("Question: Which teams?\nCypher: ")
     assert client.seen == ["MATCH (t:Team) RETURN t.name AS name"]
+
+
+def test_zeroshot_can_run_under_the_limits_of_the_paper(tmp_path: Path) -> None:
+    """120 s and no plan rules: the baseline must not lose points to limits it was not made for."""
+    class Official(_RowsClient):
+        def execute_unrestricted(self, cypher: str, *, timeout_s: float) -> Any:
+            assert timeout_s == 120.0
+            return _RowsClient.execute_read_safe(self, cypher)
+
+        def execute_read_safe(self, cypher: str, params: Any = None) -> Any:
+            raise AssertionError("the sandbox was used")
+
+    client = Official([{"name": "Lakers"}])
+    res, _ = _zeroshot(tmp_path, "MATCH (t) RETURN t.name", client, official_limits=True)
+    assert res.exact_rows == ({"name": "Lakers"},) and client.seen == ["MATCH (t) RETURN t.name"]
+    assert res.generated_cypher == "MATCH (t) RETURN t.name"
 
 
 def test_zeroshot_execution_error_scores_as_failed_not_crash(tmp_path: Path) -> None:
@@ -230,6 +246,18 @@ def test_resume_keeps_finished_queries_and_drops_crashed_ones(tmp_path: Path) ->
     assert done == {("s", "bm25", "1"), ("s", "bm25", "3")}
     assert [o.query_id for o in read_outcomes(path)] == ["1", "3"]
     assert _prepare_outcomes(path, resume=False) == set() and not path.exists()
+
+
+def test_resume_of_one_split_keeps_the_crashes_of_the_others(tmp_path: Path) -> None:
+    """Runs that do one split per process must not lose crashed rows silently."""
+    from witness_rag.runtime.experiment import _prepare_outcomes, read_outcomes
+
+    path = tmp_path / "outcomes.jsonl"
+    path.write_text(json.dumps(_outcome("1", "RUNTIME_ERROR").to_record()) + "\n")
+    assert _prepare_outcomes(path, resume=True, rerun=lambda o: o.split == "other") == set()
+    assert [o.query_id for o in read_outcomes(path)] == ["1"]
+    assert _prepare_outcomes(path, resume=True, rerun=lambda o: o.split == "s") == set()
+    assert read_outcomes(path) == []
 
 
 def test_parallel_runner_covers_every_query_once_across_workers() -> None:

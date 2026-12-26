@@ -1,0 +1,77 @@
+# Round 2 group B A/B on val/dev (docs/plans/2026-12-17-quality-latency-round2-plan.md), cb arm r2.
+# Code: artifacts/ab_src/r2 (both arms). Run: scripts/r2ab.sh
+experiment_name: r2ab_cb_r2
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+n_trajectories: 1
+max_steps: 10
+max_verifier_rejections: 2
+max_plan_revisions: 2
+max_parse_retries: 2
+max_nodes_touched: 5000
+max_total_tokens: 160000
+clause_planning: llm
+regime_a_compile_first: true
+mention_grounding: true
+answer_shaping: true
+question_rank_scoring: true
+relaxed_empty_ranking: true
+witness_rerank_mode: llm_listwise
+answer_type_guard: true
+prefetch_answer_type: true
+inline_spot_check: true
+embedder_device: cuda
+cache_mode: read_write
+cache_db_path: artifacts/cache/r2ab_cb_r2.sqlite
+run_dir: artifacts/runs/r2ab_cb_r2
+vllm_bin: .venv-vllm/bin/vllm
+workers: 2
+# Pinned 2026-12-20: round-4 flags became the default; this experiment ran without them.
+ast_repair_v2: false
+superlative_one: false
+schema_path_hints: false
+
+splits:
+- name: cypherbench_terrorist_attack_dev
+  benchmark: cypherbench
+  dataset: terrorist_attack
+  split: dev
+  graph_profile: cypherbench_terrorist_attack
+  num_queries: 200
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_terrorist_attack
+  exclude_query_ids_path: configs/query_sets/cypherbench_terrorist_attack_dev_used.txt
+json_repair: true
+clean_history: true
+terse_submit: true
+stall_stop_after: 2
+auto_submit: true
+
+# Pinned 2026-12-18: the code defaults became the round-2 final configuration
+# (docs/plans/2026-12-17-quality-latency-round2-plan.md); these are the defaults this
+# experiment ran with.
+pre_ground_anchors: false
+anchor_completion_max: 25
+closure_top_k: 25
+tier2_clause_evidence: false
+close_after_rejection: false
+drop_sort_key: false
+answer_shape_checks: false
+
+# Pinned 2026-12-19: distinct_by_node became the default; this experiment ran without it.
+distinct_by_node: false
+
+# Pinned 2026-12-19: auto_submit_b became the default; this experiment ran without it.
+auto_submit_b: false
+
+# Pinned 2026-12-21: ast_repair_v3 became the default; this experiment ran without it.
+ast_repair_v3: false
+# Pinned 2026-12-21: ast_repair_v4, tier2_top_m 40 and tier2_max_prompt_tokens 8192 became the defaults; this experiment ran without them.
+ast_repair_v4: false
+tier2_top_m: 25
+tier2_max_prompt_tokens: 4000
+# Ran before ast_repair_v5 became the CypherBench default (2026-12-25).
+ast_repair_v5: false

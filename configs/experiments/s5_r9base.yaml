@@ -1,0 +1,32 @@
+# Round 9 (docs/round9_notes.md): STaRK trajectory exemplars. Same 300 val questions as s5_base1 (same seed and exclude list).
+# Control: current code defaults, live.
+# Code frozen in artifacts/ab_src/sx_ab. Chain: scripts/sx_ab.sh.
+experiment_name: s5_r9base
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+embedder_device: cuda
+workers: 2
+cache_mode: read_write
+cache_db_path: artifacts/cache/s5_r9base.sqlite
+run_dir: artifacts/runs/s5_r9base
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: stark_prime_val
+  benchmark: stark
+  dataset: prime
+  split: val
+  graph_profile: stark_prime
+  num_queries: 300
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+  exclude_query_ids_path: configs/query_sets/stark_prime_val_r5_exclude.txt
+# Pinned 2026-12-23: traj_exemplars_k 3 became the STaRK default; this experiment ran without it.
+traj_exemplars_k: 0
+# Pinned 2026-12-24: the round-10 plan flags became the default; this experiment ran without.
+plan_semantic_soft: false
+plan_attr_schema_check: false
+graph_evidence_rerank: 0
+graph_evidence_candidates: false

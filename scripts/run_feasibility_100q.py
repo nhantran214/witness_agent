@@ -109,6 +109,9 @@ class FeasibilityConfig(BaseModel):
     regime_a_compile_first: bool = True
     cache_mode: CacheMode = "read_write"
     witness_rerank_mode: Literal["deterministic", "llm_listwise"] = "deterministic"
+    # The Phase-0 gate measures the base agent: the answer-type LLM call (an agent default since
+    # 2026-12-18) stays off unless the gate config asks for it.
+    answer_type_guard: bool = False
     gates: FeasibilityGateThresholds = Field(default_factory=FeasibilityGateThresholds)
     splits: tuple[SplitSpec, ...]
     report_path: str = "artifacts/feasibility_100q_report.json"
@@ -209,8 +212,9 @@ class _SmokeMicroGraphClient:
         params: Mapping[str, Any] | None = None,
         *,
         timeout_s: float | None = None,
+        retry: bool = True,
     ) -> QueryExecutionResult:
-        _ = timeout_s
+        _ = (timeout_s, retry)
         p = dict(params or {})
         q = cypher.strip()
 
@@ -618,6 +622,7 @@ def run_feasibility_gate(
         max_nodes_touched=cfg.max_nodes_touched,
         max_total_tokens=cfg.max_total_tokens,
         witness_rerank_mode=cfg.witness_rerank_mode,
+        answer_type_guard=cfg.answer_type_guard,
         clause_planning=cfg.clause_planning,
         regime_a_compile_first=cfg.regime_a_compile_first,
     )

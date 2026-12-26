@@ -1,0 +1,51 @@
+# Round 6 (docs/round6_notes.md): third fresh CypherBench dev slice, 150 unseen questions each of art,
+# soccer, terrorist_attack (disjoint from cb4_* and cb4b_*). Control: current code defaults, live. Code frozen in artifacts/ab_src/r6. Chain: scripts/r6.sh.
+experiment_name: cb6_base1
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+embedder_device: cuda
+workers: 2
+cache_mode: read_write
+cache_db_path: artifacts/cache/cb6_base1.sqlite
+run_dir: artifacts/runs/cb6_base1
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: cypherbench_art_dev
+  benchmark: cypherbench
+  dataset: art
+  split: dev
+  graph_profile: cypherbench_art
+  num_queries: 150
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_art
+  exclude_query_ids_path: configs/query_sets/cypherbench_art_dev_r6_exclude.txt
+- name: cypherbench_soccer_dev
+  benchmark: cypherbench
+  dataset: soccer
+  split: dev
+  graph_profile: cypherbench_soccer
+  num_queries: 150
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_soccer
+  exclude_query_ids_path: configs/query_sets/cypherbench_soccer_dev_r6_exclude.txt
+- name: cypherbench_terrorist_attack_dev
+  benchmark: cypherbench
+  dataset: terrorist_attack
+  split: dev
+  graph_profile: cypherbench_terrorist_attack
+  num_queries: 150
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_terrorist_attack
+  exclude_query_ids_path: configs/query_sets/cypherbench_terrorist_attack_dev_r6_exclude.txt
+
+# Pinned 2026-12-21: ast_repair_v3 became the default; this experiment ran without it.
+ast_repair_v3: false
+# Pinned 2026-12-21: ast_repair_v4, tier2_top_m 40 and tier2_max_prompt_tokens 8192 became the defaults; this experiment ran without them.
+ast_repair_v4: false
+tier2_top_m: 25
+tier2_max_prompt_tokens: 4000
+# Ran before ast_repair_v5 became the CypherBench default (2026-12-25).
+ast_repair_v5: false

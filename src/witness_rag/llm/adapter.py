@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import hashlib
 import json
 import os
@@ -34,6 +36,19 @@ class LLMHTTPError(RuntimeError):
     """Raised for non-2xx LLM endpoint responses, carrying the sanitized server message."""
 
 
+_RETRYABLE_STATUS: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_COMMERCIAL_RETRY_ATTEMPTS = 8  # backoff 2, 4, ... 60 s: about 4 minutes before giving up
+
+
+def _retry_delay(resp: httpx.Response, attempt: int) -> float:
+    """Seconds to wait before retry `attempt + 1`: Retry-After if sane, else exponential."""
+    try:
+        after = float(resp.headers.get("retry-after", ""))
+    except ValueError:
+        after = -1.0
+    return after if 0.0 <= after <= 120.0 else float(min(60, 2**attempt))
+
+
 class ModelProfile(BaseModel):
     """Typed model configuration for commercial API or local vLLM tiers (KTD6, R14)."""
 
@@ -55,6 +70,31 @@ class ModelProfile(BaseModel):
     max_tokens: int = Field(default=1024, ge=64, le=16384)
     timeout_s: float = Field(default=60.0, gt=0.0)
     vllm_launch_args: tuple[str, ...] = Field(default=())
+    # Chat templates that accept one tool call per assistant message (Llama 3.1): agents
+    # execute only the first call, so requests keep only that one. Off for other models, whose
+    # prompts stay byte-identical.
+    single_tool_call_per_message: bool = False
+    # Models that pass list/object/null arguments as strings (Llama 3.1: `"ids": "['a']"`,
+    # `"ref": "None"`): such strings are decoded where the tool's JSON schema expects a list,
+    # object or null. The cache keeps the raw reply. Off for other models.
+    coerce_stringified_tool_args: bool = False
+    # Prompt tokens kept free for the chat template around messages and tool schemas, which
+    # the budget counts as compact JSON. None = the default (512). Llama 3.1 renders tool
+    # schemas indented, ~1.9K tokens more than compact JSON for the witness tools.
+    prompt_template_margin: int | None = Field(default=None, ge=0)
+    # Ablation only (backbone diagnostic, docs/backbone_diagnostic.md): `tool_choice` sent
+    # whenever tools are offered and the caller names none. "required" forces a tool call; with
+    # vLLM launched with `--tool-strict-level parameter` the arguments are also decoded under
+    # the tools' JSON schemas, so malformed JSON and schema violations cannot be emitted.
+    # Part of the cache key. None = model decides (default).
+    default_tool_choice: Literal["required"] | None = None
+    # OpenAI-style `reasoning_effort`, sent as-is. Gemini's OpenAI-compatible endpoint maps it
+    # to the model's thinking level (thinking cannot be turned off on Gemini 3/4). Part of the
+    # cache key. None = not sent (every earlier profile).
+    reasoning_effort: Literal["none", "minimal", "low", "medium", "high", "xhigh"] | None = None
+    # Some OpenAI-compatible endpoints reject `seed` (Gemini: HTTP 400 "Unknown name seed").
+    # The seed stays in the cache key either way.
+    send_seed: bool = True
 
     @field_validator("api_key_env")
     @classmethod
@@ -161,6 +201,59 @@ class LLMResponse(BaseModel):
     usage: TokenAccounting = Field(default_factory=TokenAccounting)
     model_id: str = Field(min_length=1)
     finish_reason: str = "stop"
+    # True when a ToolArgEarlyStop cut the reply: arguments after the cut were never generated.
+    early_stopped: bool = False
+
+
+class ToolArgEarlyStop(BaseModel):
+    """Stop decoding a tool call once it starts an argument that nothing downstream reads.
+
+    Latency only: the request (prompt, tools, sampling) is unchanged, so the model's output up
+    to the cut point is the one it would have produced anyway. The call keeps every argument
+    written before the first top-level key in `stop_keys`; the rest of the generation is
+    aborted. Only for tools whose later arguments are known to be unused (see the orchestrator's
+    `submit_early_stop`).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tool_names: tuple[str, ...] = Field(min_length=1)
+    stop_keys: tuple[str, ...] = Field(min_length=1)
+
+
+_JSON_KEY_RE = re.compile(r'\s*"([^"\\]*)"\s*:')
+
+
+def early_stop_cut(args_text: str, stop_keys: Sequence[str]) -> int | None:
+    """Index of the top-level ',' that precedes the first `stop_keys` key, else None.
+
+    `args_text` is a (possibly partial) JSON object. A key counts only once its closing quote
+    and ':' have arrived; `args_text[:index] + "}"` is then a complete JSON object holding every
+    earlier argument. The first key is never cut (nothing would be left).
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for i, ch in enumerate(args_text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == "," and depth == 1:
+            match = _JSON_KEY_RE.match(args_text, i + 1)
+            if match and match.group(1) in stop_keys:
+                return i
+    return None
 
 
 def _hash_canonical(obj: Any) -> str:
@@ -182,8 +275,12 @@ def build_llm_cache_key(
     trajectory_idx: int = 0,
     db_snapshot_id: str = "",
     prompt_prefix_hash: str | None = None,
+    early_stop: ToolArgEarlyStop | None = None,
 ) -> CacheKey:
-    """Build a canonical CacheKey isolating enabled_operators, rerank prompts, and trajectories."""
+    """Build a canonical CacheKey isolating enabled_operators, rerank prompts, and trajectories.
+
+    `early_stop` enters the key only when set, so keys without it are unchanged.
+    """
     tool_names = [
         str(t.get("function", {}).get("name", ""))
         for t in (tools or ())
@@ -196,16 +293,17 @@ def build_llm_cache_key(
             "tool_names": tool_names,
         }
     )
-    params_hash = _hash_canonical(
-        {
-            "tools": [dict(t) for t in (tools or ())],
-            "tool_choice": tool_choice,
-            "response_format": dict(response_format) if response_format is not None else None,
-            "temperature": round(float(temperature), 6),
-            "max_tokens": int(max_tokens),
-            "guided_decoding_backend": guided_decoding_backend,
-        }
-    )
+    params: dict[str, Any] = {
+        "tools": [dict(t) for t in (tools or ())],
+        "tool_choice": tool_choice,
+        "response_format": dict(response_format) if response_format is not None else None,
+        "temperature": round(float(temperature), 6),
+        "max_tokens": int(max_tokens),
+        "guided_decoding_backend": guided_decoding_backend,
+    }
+    if early_stop is not None:
+        params["early_stop"] = early_stop.model_dump(mode="json")
+    params_hash = _hash_canonical(params)
     return CacheKey(
         model_id=model_id,
         prompt_hash=prompt_hash,
@@ -237,6 +335,7 @@ class LLMAdapter(Protocol):
         db_snapshot_id: str = "",
         cache_mode: CacheMode | None = None,
         prompt_prefix_hash: str | None = None,
+        early_stop: ToolArgEarlyStop | None = None,
     ) -> LLMResponse: ...
 
 
@@ -247,6 +346,101 @@ def _extract_thinking_tokens(raw_usage: Mapping[str, Any]) -> int:
     if isinstance(details, Mapping) and isinstance(details.get("reasoning_tokens"), int):
         return max(0, int(details["reasoning_tokens"]))
     return 0
+
+
+def _schema_kinds(schema: Any, defs: Mapping[str, Any], depth: int = 0) -> set[str]:
+    """JSON types a (pydantic-generated) schema accepts, following $ref / anyOf / oneOf."""
+    if not isinstance(schema, Mapping) or depth > 8:
+        return set()
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        return _schema_kinds(defs.get(ref.split("/")[-1]), defs, depth + 1)
+    kinds: set[str] = set()
+    t = schema.get("type")
+    if isinstance(t, str):
+        kinds.add(t)
+    elif isinstance(t, list):
+        kinds.update(str(x) for x in t)
+    if "properties" in schema:
+        kinds.add("object")
+    if "items" in schema or "prefixItems" in schema:
+        kinds.add("array")
+    for key in ("anyOf", "oneOf", "allOf"):
+        for sub in schema.get(key) or ():
+            kinds |= _schema_kinds(sub, defs, depth + 1)
+    return kinds
+
+
+def _decode_stringified(value: str, kinds: set[str]) -> Any:
+    """`value` decoded to a list/dict/None that the schema accepts, else `value` unchanged."""
+    text = value.strip()
+    if "null" in kinds and text in ("None", "null"):
+        return None
+    if text[:1] not in ("[", "{") or text[-1:] not in ("]", "}"):
+        return value
+    decoded: Any = None
+    try:
+        decoded = json.loads(text)
+    except ValueError:
+        with contextlib.suppress(ValueError, SyntaxError, MemoryError, RecursionError):
+            decoded = ast.literal_eval(text)
+    if isinstance(decoded, list) and "array" in kinds:
+        return decoded
+    if isinstance(decoded, dict) and "object" in kinds:
+        return decoded
+    return value
+
+
+def coerce_stringified_tool_args(
+    tool_calls: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None
+) -> tuple[dict[str, Any], ...]:
+    """Decode string arguments where the called tool's schema expects a list, object or null."""
+    schemas: dict[str, Mapping[str, Any]] = {}
+    for t in tools or ():
+        tfn = t.get("function") if isinstance(t, Mapping) else None
+        if isinstance(tfn, Mapping) and isinstance(tfn.get("parameters"), Mapping):
+            schemas[str(tfn.get("name"))] = tfn["parameters"]
+    out: list[dict[str, Any]] = []
+    for tc in tool_calls:
+        call = dict(tc)
+        fn = call.get("function")
+        if not isinstance(fn, Mapping):
+            out.append(call)
+            continue
+        params = schemas.get(str(fn.get("name")))
+        raw = fn.get("arguments")
+        args: Any = raw
+        if isinstance(raw, str):
+            try:
+                args = json.loads(raw)
+            except ValueError:
+                args = None
+        if params is not None and isinstance(args, dict):
+            defs = params.get("$defs") or {}
+            props = params.get("properties") or {}
+            required = set(params.get("required") or ())
+            changed = False
+            for key, val in list(args.items()):
+                if not (isinstance(val, str) and key in props):
+                    continue
+                kinds = _schema_kinds(props[key], defs)
+                if (
+                    val.strip() in ("None", "null")
+                    and "null" not in kinds
+                    and "string" not in kinds
+                    and key not in required
+                ):
+                    del args[key]  # an optional argument "set" to None: use its default
+                    changed = True
+                    continue
+                new = _decode_stringified(val, kinds)
+                if new is not val:
+                    args[key] = new
+                    changed = True
+            if changed:
+                call["function"] = {**fn, "arguments": json.dumps(args, ensure_ascii=False)}
+        out.append(call)
+    return tuple(out)
 
 
 class OpenAICompatibleLLMAdapter:
@@ -291,9 +485,15 @@ class OpenAICompatibleLLMAdapter:
         max_tokens: int,
         seed: int,
     ) -> dict[str, Any]:
+        out_messages = [dict(m) for m in messages]
+        if self.profile.single_tool_call_per_message:
+            for m in out_messages:
+                calls = m.get("tool_calls")
+                if m.get("role") == "assistant" and isinstance(calls, list) and len(calls) > 1:
+                    m["tool_calls"] = calls[:1]
         body: dict[str, Any] = {
             "model": self.profile.model_id,
-            "messages": [dict(m) for m in messages],
+            "messages": out_messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "seed": seed,
@@ -306,6 +506,10 @@ class OpenAICompatibleLLMAdapter:
             body["response_format"] = dict(response_format)
         if self.profile.provider == "vllm" and self.profile.guided_decoding_backend:
             body["guided_decoding_backend"] = self.profile.guided_decoding_backend
+        if self.profile.reasoning_effort is not None:
+            body["reasoning_effort"] = self.profile.reasoning_effort
+        if not self.profile.send_seed:
+            del body["seed"]
         return body
 
     def generate(
@@ -322,10 +526,16 @@ class OpenAICompatibleLLMAdapter:
         db_snapshot_id: str = "",
         cache_mode: CacheMode | None = None,
         prompt_prefix_hash: str | None = None,
+        early_stop: ToolArgEarlyStop | None = None,
     ) -> LLMResponse:
         eff_temp = self.profile.temperature if temperature is None else temperature
         eff_max_tokens = self.profile.max_tokens if max_tokens is None else max_tokens
         eff_cache_mode = cache_mode if cache_mode is not None else self.cache_mode
+        if tools and tool_choice is None and self.profile.default_tool_choice is not None:
+            tool_choice = self.profile.default_tool_choice
+        # Early stop streams the reply, which only the local vLLM path implements.
+        if not tools or self.profile.provider != "vllm":
+            early_stop = None
 
         cache_key = build_llm_cache_key(
             model_id=self.profile.model_id,
@@ -335,27 +545,27 @@ class OpenAICompatibleLLMAdapter:
             response_format=response_format,
             temperature=eff_temp,
             max_tokens=eff_max_tokens,
-            guided_decoding_backend=(
-                self.profile.guided_decoding_backend
-                if self.profile.provider == "vllm"
-                else None
-            ),
+            guided_decoding_backend=self._decoding_signature(),
             seed=seed,
             trajectory_idx=trajectory_idx,
             db_snapshot_id=db_snapshot_id,
             prompt_prefix_hash=prompt_prefix_hash,
+            early_stop=early_stop,
         )
 
         if self.cache is not None:
             cached = self.cache.get(cache_key, mode=eff_cache_mode)
             if cached is not None:
                 resp = LLMResponse.model_validate(cached.response)
-                return resp.model_copy(
-                    update={
-                        "usage": resp.usage.model_copy(
-                            update={"cache_hit": True, "llm_latency_ms": 0.0}
-                        )
-                    }
+                return self._coerce(
+                    resp.model_copy(
+                        update={
+                            "usage": resp.usage.model_copy(
+                                update={"cache_hit": True, "llm_latency_ms": 0.0}
+                            )
+                        }
+                    ),
+                    tools,
                 )
 
         api_key = self._resolve_api_key()
@@ -375,15 +585,10 @@ class OpenAICompatibleLLMAdapter:
         )
 
         t0 = time.perf_counter()
-        with self._semaphore:
-            http_resp = self._client.post(endpoint, headers=headers, json=body)
-            if http_resp.is_error:
-                # Keep the server's explanation (vLLM puts the reason for a 400 in the body).
-                raise LLMHTTPError(
-                    f"{self.profile.profile_name}: HTTP {http_resp.status_code} from "
-                    f"{endpoint}: {sanitize_text(http_resp.text)[:2000]}"
-                )
-            payload = http_resp.json()
+        if early_stop is not None:
+            payload = self._post_streaming(endpoint, headers, body, early_stop)
+        else:
+            payload = self._post(endpoint, headers, body)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         choices = payload.get("choices") or []
@@ -394,7 +599,8 @@ class OpenAICompatibleLLMAdapter:
         tool_calls = tuple(dict(tc) for tc in raw_tool_calls if isinstance(tc, Mapping))
         finish_reason = str(first_choice.get("finish_reason") or "stop")
 
-        raw_usage = payload.get("usage") if isinstance(payload.get("usage"), Mapping) else {}
+        usage_obj = payload.get("usage")
+        raw_usage: Mapping[str, Any] = usage_obj if isinstance(usage_obj, Mapping) else {}
         usage = TokenAccounting(
             prompt_tokens=max(0, int(raw_usage.get("prompt_tokens", 0))),
             completion_tokens=max(0, int(raw_usage.get("completion_tokens", 0))),
@@ -409,6 +615,7 @@ class OpenAICompatibleLLMAdapter:
             usage=usage,
             model_id=str(payload.get("model") or self.profile.model_id),
             finish_reason=finish_reason,
+            early_stopped=bool(payload.get("early_stopped")),
         )
 
         if self.cache is not None:
@@ -427,7 +634,168 @@ class OpenAICompatibleLLMAdapter:
                 extra_secrets=extra_secrets,
             )
 
-        return llm_resp
+        return self._coerce(llm_resp, tools)
+
+    def _post(
+        self, endpoint: str, headers: Mapping[str, str], body: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        # Commercial APIs answer rate limits and overload with 429/5xx; those are retried with
+        # backoff (Retry-After when given). Local vLLM errors are bugs, so they fail at once.
+        attempts = _COMMERCIAL_RETRY_ATTEMPTS if self.profile.tier == "commercial" else 1
+        for attempt in range(1, attempts + 1):
+            with self._semaphore:
+                http_resp = self._client.post(endpoint, headers=dict(headers), json=dict(body))
+            if http_resp.status_code in _RETRYABLE_STATUS and attempt < attempts:
+                time.sleep(_retry_delay(http_resp, attempt))
+                continue
+            break
+        if http_resp.is_error:
+            # Keep the server's explanation (vLLM puts the reason for a 400 in the body).
+            raise LLMHTTPError(
+                f"{self.profile.profile_name}: HTTP {http_resp.status_code} from "
+                f"{endpoint}: {sanitize_text(http_resp.text)[:2000]}"
+            )
+        payload = http_resp.json()
+        return payload if isinstance(payload, dict) else {}
+
+    def _post_streaming(
+        self,
+        endpoint: str,
+        headers: Mapping[str, str],
+        body: Mapping[str, Any],
+        early_stop: ToolArgEarlyStop,
+    ) -> dict[str, Any]:
+        """Stream the reply and abort it once an early-stop tool call starts a stop key.
+
+        Returns a non-streaming-shaped payload. Arguments are re-serialized the way vLLM's
+        non-streaming tool parser does (`json.dumps(..., ensure_ascii=False)`); a tool call
+        whose arguments are not valid JSON is returned as text content, as that parser does.
+        Leaving the `stream` context closes the connection, which makes vLLM abort the request.
+        """
+        stream_body = {
+            **body,
+            "stream": True,
+            "stream_options": {"include_usage": True, "continuous_usage_stats": True},
+        }
+        content_parts: list[str] = []
+        calls: dict[int, dict[str, str]] = {}
+        usage: Mapping[str, Any] = {}
+        model = ""
+        finish_reason: str | None = None
+        cut: tuple[int, int] | None = None
+        with self._semaphore, self._client.stream(
+            "POST", endpoint, headers=dict(headers), json=stream_body
+        ) as resp:
+            if resp.is_error:
+                resp.read()
+                raise LLMHTTPError(
+                    f"{self.profile.profile_name}: HTTP {resp.status_code} from "
+                    f"{endpoint}: {sanitize_text(resp.text)[:2000]}"
+                )
+            for line in resp.iter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[len("data:") :].strip()
+                if data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                model = str(chunk.get("model") or model)
+                if isinstance(chunk.get("usage"), Mapping):
+                    usage = chunk["usage"]
+                for choice in chunk.get("choices") or ():
+                    if choice.get("finish_reason"):
+                        finish_reason = str(choice["finish_reason"])
+                    delta = choice.get("delta") or {}
+                    if delta.get("content"):
+                        content_parts.append(str(delta["content"]))
+                    for tc in delta.get("tool_calls") or ():
+                        idx = int(tc.get("index") or 0)
+                        slot = calls.setdefault(idx, {"id": "", "name": "", "args": ""})
+                        if tc.get("id"):
+                            slot["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] = str(fn["name"])
+                        if fn.get("arguments"):
+                            slot["args"] += str(fn["arguments"])
+                        if slot["name"] in early_stop.tool_names and cut is None:
+                            at = early_stop_cut(slot["args"], early_stop.stop_keys)
+                            if at is not None:
+                                cut = (idx, at)
+                if cut is not None:
+                    break
+
+        content = "".join(content_parts)
+        tool_calls: list[dict[str, Any]] = []
+        for idx in sorted(calls):
+            if cut is not None and idx > cut[0]:
+                break
+            slot = calls[idx]
+            raw = slot["args"]
+            if cut is not None and idx == cut[0]:
+                raw = raw[: cut[1]] + "}"
+            try:
+                arguments = json.dumps(json.loads(raw), ensure_ascii=False)
+            except ValueError:
+                # vLLM's non-streaming parser returns the whole reply as text in this case.
+                rebuilt = "".join(
+                    "<tool_call>\n"
+                    + json.dumps({"name": c["name"]}, ensure_ascii=False)[:-1]
+                    + ', "arguments": '
+                    + c["args"]
+                    + "}\n</tool_call>"
+                    for _, c in sorted(calls.items())
+                )
+                return {
+                    "model": model,
+                    "choices": [
+                        {"message": {"content": content + rebuilt}, "finish_reason": "stop"}
+                    ],
+                    "usage": dict(usage),
+                }
+            tool_calls.append(
+                {
+                    "id": slot["id"] or f"chatcmpl-tool-{idx}",
+                    "type": "function",
+                    "function": {"name": slot["name"], "arguments": arguments},
+                }
+            )
+        message: dict[str, Any] = {"content": content or None}
+        if tool_calls:
+            message["tool_calls"] = tool_calls
+        if cut is not None:
+            finish_reason = "tool_calls"
+        return {
+            "model": model,
+            "choices": [{"message": message, "finish_reason": finish_reason or "stop"}],
+            "usage": dict(usage),
+            "early_stopped": cut is not None,
+        }
+
+    def _decoding_signature(self) -> str | None:
+        """Server-side decoding settings that change replies, for the cache key.
+
+        The guided-decoding backend, plus vLLM's `--tool-strict-level` when the profile launches
+        with one (absent = unchanged key, so earlier caches stay valid).
+        """
+        if self.profile.provider != "vllm":
+            effort = self.profile.reasoning_effort
+            return None if effort is None else f"reasoning_effort={effort}"
+        sig = self.profile.guided_decoding_backend
+        args = list(self.profile.vllm_launch_args)
+        if "--tool-strict-level" in args[:-1]:
+            level = args[args.index("--tool-strict-level") + 1]
+            sig = f"{sig}|tool_strict_level={level}"
+        return sig
+
+    def _coerce(
+        self, resp: LLMResponse, tools: Sequence[Mapping[str, Any]] | None
+    ) -> LLMResponse:
+        if not self.profile.coerce_stringified_tool_args or not resp.tool_calls:
+            return resp
+        return resp.model_copy(
+            update={"tool_calls": coerce_stringified_tool_args(resp.tool_calls, tools)}
+        )
 
     def close(self) -> None:
         if self._owns_client:
@@ -476,10 +844,13 @@ class CachedListwiseRerankerBackend(ListwiseRerankerBackend):
         messages = (
             {
                 "role": "system",
+                # Same answer format as the prompt asks for. Inviting element ids and
+                # rationales here made some calls write long explanations: replay of 300 STaRK
+                # val calls, mean latency 2.6 s -> 1.4 s, p90 8.3 s -> 2.1 s, same rankings.
                 "content": (
-                    "You are WitnessRank Tier-2. Return ONLY a JSON object with keys "
-                    "`ranked_element_ids` (ordered list of candidate element_ids) and "
-                    "optional `rationales` (dict mapping element_id to brief rationale)."
+                    "You are WitnessRank Tier-2. Return ONLY a JSON object "
+                    '{"ranking": [candidate numbers, best first]}; no other keys, '
+                    "no explanations."
                 ),
             },
             {"role": "user", "content": prompt},
@@ -505,20 +876,19 @@ class CachedListwiseRerankerBackend(ListwiseRerankerBackend):
                     valid_set = set(candidate_element_ids)
                     for item in raw_ids:
                         s_item = str(item)
+                        if s_item not in valid_set:
+                            # The prompt shows candidates only by number [1..M], so a model that
+                            # follows the system message's key answers with numbers here.
+                            s_item = self._candidate_key_to_eid(s_item, candidate_element_ids)
                         if s_item in valid_set and s_item not in ranked_ids:
                             ranked_ids.append(s_item)
                 # Short keys: candidate numbers [1..M] in prompt order.
                 raw_keys = parsed.get("ranking")
                 if isinstance(raw_keys, list):
                     for item in raw_keys:
-                        try:
-                            k = int(str(item).strip().strip("[]"))
-                        except ValueError:
-                            continue
-                        if 1 <= k <= len(candidate_element_ids):
-                            eid = candidate_element_ids[k - 1]
-                            if eid not in ranked_ids:
-                                ranked_ids.append(eid)
+                        eid = self._candidate_key_to_eid(str(item), candidate_element_ids)
+                        if eid and eid not in ranked_ids:
+                            ranked_ids.append(eid)
                 raw_rats = parsed.get("rationales")
                 if isinstance(raw_rats, Mapping):
                     rationales = {str(k): str(v)[:200] for k, v in raw_rats.items()}
@@ -540,6 +910,15 @@ class CachedListwiseRerankerBackend(ListwiseRerankerBackend):
         )
         self.last_verdict = verdict
         return verdict
+
+    @staticmethod
+    def _candidate_key_to_eid(key: str, candidate_element_ids: tuple[str, ...]) -> str:
+        """Candidate number '3' / '[3]' (1-based, prompt order) -> element id; '' if not one."""
+        try:
+            k = int(key.strip().strip("[]"))
+        except ValueError:
+            return ""
+        return candidate_element_ids[k - 1] if 1 <= k <= len(candidate_element_ids) else ""
 
 
 MockTurnItem = (
@@ -716,6 +1095,7 @@ class DeterministicMockLLMAdapter:
         db_snapshot_id: str = "",
         cache_mode: CacheMode | None = None,
         prompt_prefix_hash: str | None = None,
+        early_stop: ToolArgEarlyStop | None = None,
     ) -> LLMResponse:
         eff_mode = cache_mode if cache_mode is not None else self.cache_mode
         cache_key = build_llm_cache_key(
@@ -730,6 +1110,7 @@ class DeterministicMockLLMAdapter:
             trajectory_idx=trajectory_idx,
             db_snapshot_id=db_snapshot_id,
             prompt_prefix_hash=prompt_prefix_hash,
+            early_stop=early_stop,
         )
         self.calls.append(
             {

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -219,6 +220,35 @@ def _repair_hint_for_clause(clause: Clause) -> str:
     return f"Provide verifiable evidence for clause '{clause.clause_id}' ({clause.target_role})."
 
 
+# Round 2 D2/D3 (answer_shape_checks): question wording that fixes the table's shape.
+_NAMES_AND_COUNT_RE = re.compile(
+    r"\bnames?\b.*\band (?:how many|the (?:number|count) of)\b", re.IGNORECASE | re.DOTALL
+)
+_SAME_AS_RE = re.compile(r"\bsame\b.+\bas\b", re.IGNORECASE | re.DOTALL)
+# Round 4 (shape_checks_v2).
+_COUNT_QUESTION_RE = re.compile(
+    r"^\s*(?:how many|what is the (?:total )?number of|what is the count of|count)\b",
+    re.IGNORECASE,
+)
+_PER_ITEM_RE = re.compile(r"\b(?:each|per|every|respectively)\b", re.IGNORECASE)
+_COMPARATIVE_RE = re.compile(
+    r"\b(?:more|less|fewer|higher|lower|longer|shorter|later|earlier|older|younger|larger|"
+    r"smaller|bigger|heavier|lighter|taller|greater|first|last|before|after)\b",
+    re.IGNORECASE,
+)
+_YES_NO_SAME_RE = re.compile(
+    r"^\s*(?:do|does|did|is|are|was|were|has|have|had)\b.*\b(?:same|share|shared|equal|"
+    r"identical)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+# A choice between two named entities: '...[,:] A or B?' closing the question, or
+# 'Which X, A or B, ...?' in the middle of it.
+_CHOICE_OF_TWO_RE = re.compile(
+    r"(?:[,:]\s*[^,:?]+?\s+or\s+[^,:?]+\?\s*$|,\s*[^,:?]+?\s+or\s+[^,:?]+?,)", re.IGNORECASE
+)
+_WIDE_TABLE_COLUMNS = 4
+
+
 class ClauseVerifier:
     """Deterministic verifier gating SUBMIT_WITNESS before Phase-2 WitnessClose (U5, F2, R8)."""
 
@@ -229,10 +259,14 @@ class ClauseVerifier:
         max_rejections: int = 2,
         count_ceiling: int | None = None,
         client: GraphQueryClient | None = None,
+        answer_shape_checks: bool = False,
+        shape_checks_v2: bool = False,
     ) -> None:
         if max_rejections < 0:
             raise ValueError("max_rejections must be >= 0")
         self.registry = registry
+        self.answer_shape_checks = answer_shape_checks
+        self.shape_checks_v2 = shape_checks_v2
         self.max_rejections = max_rejections
         self.count_ceiling = count_ceiling
         self.client = client
@@ -504,6 +538,176 @@ class ClauseVerifier:
 
         return tuple(missing), tuple(hints)
 
+    def _answer_shape_rejection(
+        self,
+        regime: RegimeName,
+        question: str,
+        compiled_query: CompiledQuery | None,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> VerificationFeedback | None:
+        """Round 2 D2/D3: tables whose shape contradicts the question's wording.
+
+        - 'names of X ... and how many ...' answered with a single (count) column;
+        - 'the same P as E' answered with E itself (every row repeats a name the query filters
+          on), which only says E shares P with itself.
+        """
+        columns = list(rows[0].keys())
+        if self.shape_checks_v2:
+            v2 = self._answer_shape_rejection_v2(regime, question, compiled_query, rows)
+            if v2 is not None:
+                return v2
+        if not self.answer_shape_checks:
+            return None
+        if (
+            _NAMES_AND_COUNT_RE.search(question)
+            and len(columns) == 1
+            and compiled_query is not None
+            and compiled_query.has_aggregation
+        ):
+            return self._reject(
+                regime=regime,
+                reason_code="NAMES_NOT_RETURNED",
+                message=(
+                    "The question asks for names and a count for each, but the table has only "
+                    f"the column {columns[0]!r}."
+                ),
+                repair_hints=(
+                    "Group by the entity whose names are asked (group_by ['x.name']) and return "
+                    "x.name next to the count, then submit that table.",
+                ),
+            )
+        given = {
+            str(value).casefold()
+            for _, prop, value in (compiled_query.equality_bindings if compiled_query else ())
+            if prop == "name" and isinstance(value, str)
+        }
+        if (
+            given
+            and _SAME_AS_RE.search(question)
+            and all(
+                any(isinstance(v, str) and v.casefold() in given for v in row.values())
+                for row in rows
+            )
+        ):
+            return self._reject(
+                regime=regime,
+                reason_code="ANSWER_IS_GIVEN_ENTITY",
+                message=(
+                    "Every row is the entity the question names; 'the same ... as E' asks for "
+                    "the other entities that share it with E."
+                ),
+                repair_hints=(
+                    "Hop from E to the shared node, then from that node to the entities of the "
+                    "asked type, and return those (E itself is not an answer).",
+                ),
+            )
+        return None
+
+    def _answer_shape_rejection_v2(
+        self,
+        regime: RegimeName,
+        question: str,
+        compiled_query: CompiledQuery | None,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> VerificationFeedback | None:
+        """Round 4 (shape_checks_v2): further tables whose shape contradicts the question.
+
+        - 'how many ...' (one total) answered by listing several rows without an aggregate;
+        - 'which/who ... more/later/..., A or B' and 'do A and B share the same P' answered
+          without AGGREGATE_PROJECT's `compare` (a property value instead of a name/boolean);
+        - a table whose every value is a name the query filters on (it only repeats the
+          entity the question names);
+        - a whole-node table (more than four columns) where the question asks for fields.
+        """
+        cypher = compiled_query.cypher if compiled_query is not None else ""
+        aggregated = compiled_query is not None and compiled_query.has_aggregation
+        compared = " AS answer" in cypher
+        values = [v for row in rows for v in row.values()]
+        given = {
+            str(value).casefold()
+            for _, prop, value in (compiled_query.equality_bindings if compiled_query else ())
+            if prop == "name" and isinstance(value, str)
+        }
+        comparison = bool(
+            _CHOICE_OF_TWO_RE.search(question) and _COMPARATIVE_RE.search(question)
+        )
+        if (
+            _COUNT_QUESTION_RE.search(question)
+            and not _PER_ITEM_RE.search(question)
+            and not aggregated
+            and not compared
+            and len(rows) > 1
+        ):
+            return self._reject(
+                regime=regime,
+                reason_code="COUNT_NOT_RETURNED",
+                message=(
+                    f"The question asks how many, but the table lists {len(rows)} rows "
+                    "instead of one number."
+                ),
+                repair_hints=(
+                    "Re-run AGGREGATE_PROJECT with agg_fn COUNT (agg_var = the counted "
+                    "variable, agg_prop for distinct values) and submit the single count.",
+                ),
+            )
+        if (comparison or _YES_NO_SAME_RE.search(question)) and not compared and not aggregated:
+            if comparison:
+                hint = (
+                    "Use AGGREGATE_PROJECT with root_label X and compare {names: [A, B], prop: "
+                    "'P', op: GREATER or LESS}; it returns the name of the one asked for."
+                )
+            else:
+                hint = (
+                    "Use AGGREGATE_PROJECT with root_label X and compare {names: [A, B], prop: "
+                    "'P', op: EQUAL}; it returns true or false."
+                )
+            if not all(isinstance(v, bool) for v in values) and not (
+                comparison
+                and all(isinstance(v, str) and v.casefold() in given for v in values)
+                and len(rows) == 1
+            ):
+                return self._reject(
+                    regime=regime,
+                    reason_code="COMPARISON_NOT_ANSWERED",
+                    message=(
+                        "The question compares two named entities, but the table holds "
+                        "property values, not the comparison's answer."
+                    ),
+                    repair_hints=(hint,),
+                )
+        if (
+            given
+            and not comparison
+            and values
+            and all(isinstance(v, str) and v.casefold() in given for v in values)
+        ):
+            return self._reject(
+                regime=regime,
+                reason_code="ANSWER_REPEATS_GIVEN_ENTITY",
+                message=(
+                    "Every value in the table is a name the question gives; the question asks "
+                    "for something about it."
+                ),
+                repair_hints=(
+                    "Return the asked property of the named entity as 'var.prop', or the "
+                    "related entities of the asked type, not the given name.",
+                ),
+            )
+        if len(rows[0]) > _WIDE_TABLE_COLUMNS and not aggregated:
+            return self._reject(
+                regime=regime,
+                reason_code="WHOLE_NODE_TABLE",
+                message=(
+                    f"The table has {len(rows[0])} columns (whole nodes); the question asks for "
+                    "specific fields."
+                ),
+                repair_hints=(
+                    "Set return_fields to exactly the asked columns ('x.name', 'x.prop'); a "
+                    "sort key is not a column unless asked.",
+                ),
+            )
+        return None
+
     def _norm_label_safe(self, label: str) -> str:
         try:
             return self.registry.resolve_label(label)
@@ -551,7 +755,47 @@ class ClauseVerifier:
 
         return tuple(dict.fromkeys(triggers))
 
+    def preview_spot_check(
+        self,
+        compiled: CompiledQuery,
+        rows: Sequence[Mapping[str, Any]],
+    ) -> dict[str, Any] | None:
+        """The 1-row spot-check sample a submission of these rows would require, or None."""
+        triggers = self._evaluate_spot_check_risks(compiled, rows)
+        if not triggers:
+            return None
+        return _build_compact_spot_check_sample(compiled=compiled, rows=rows, triggers=triggers)
+
     def verify(
+        self,
+        *,
+        request: QueryRequest,
+        clause_plan: ClausePlan,
+        workspace: Workspace,
+        submission: WitnessSubmissionPayload,
+        compiled_query: CompiledQuery | None = None,
+        phase1_rows: Sequence[Mapping[str, Any]] | None = None,
+        spot_check_sample: Mapping[str, Any] | None = None,
+        empty_certified: bool | None = None,
+        count_rejection: bool = True,
+    ) -> VerificationFeedback:
+        """Verify one submission; `count_rejection=False` leaves the rejection budget untouched.
+
+        Submissions the system makes on its own (auto_submit, auto_submit_b) must not use up the
+        budget the model has for its own SUBMIT_WITNESS calls.
+        """
+        before = self._rejection_count
+        try:
+            return self._verify(
+                request=request, clause_plan=clause_plan, workspace=workspace,
+                submission=submission, compiled_query=compiled_query, phase1_rows=phase1_rows,
+                spot_check_sample=spot_check_sample, empty_certified=empty_certified,
+            )
+        finally:
+            if not count_rejection:
+                self._rejection_count = before
+
+    def _verify(
         self,
         *,
         request: QueryRequest,
@@ -719,6 +963,18 @@ class ClauseVerifier:
                 missing_hard_clause_ids=tuple(missing_hard),
                 repair_hints=tuple(hard_hints),
             )
+
+        if (
+            (self.answer_shape_checks or self.shape_checks_v2)
+            and regime == "REGIME_A"
+            and request.output_mode == OutputMode.EXACT_TABLE
+            and resolved_rows
+        ):
+            shape_rejection = self._answer_shape_rejection(
+                regime, request.query, compiled_query, resolved_rows
+            )
+            if shape_rejection is not None:
+                return shape_rejection
 
         # 3. Regime A Dual Anti-"Executing-Yet-Wrong-Rows" Guardrails.
         if (

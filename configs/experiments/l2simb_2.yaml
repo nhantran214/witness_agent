@@ -1,0 +1,44 @@
+# Round 3 L2 simulation v2 (dry runs no longer use up the rejection budget): replay of r3_stark_base2.
+# Until auto_submit_b fires, every prompt equals the base run's (cache hits); code artifacts/ab_src/r3l2b.
+experiment_name: l2simb_2
+model_profile: qwen3_14b_awq_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 42
+embedder_device: cuda
+workers: 2
+cache_mode: read_write
+cache_db_path: artifacts/cache/l2simb_2.sqlite
+run_dir: artifacts/runs/l2simb_2
+vllm_bin: .venv-vllm/bin/vllm
+# Pinned 2026-12-20: round-4 flags became the default; this experiment ran without them.
+ast_repair_v2: false
+superlative_one: false
+schema_path_hints: false
+
+splits:
+- name: stark_prime_val
+  benchmark: stark
+  dataset: prime
+  split: val
+  graph_profile: stark_prime
+  num_queries: 300
+  qa_path: data/raw/stark/88269e23e90587f99476c5dd74e235a0877e69be/qa/prime
+  artifacts_dir: artifacts/stark_prime
+  exclude_query_ids_path: configs/query_sets/stark_prime_val_tuned.txt
+auto_submit_b: true
+
+# Pinned 2026-12-21: ast_repair_v3 became the default; this experiment ran without it.
+ast_repair_v3: false
+# Pinned 2026-12-21: ast_repair_v4, tier2_top_m 40 and tier2_max_prompt_tokens 8192 became the defaults; this experiment ran without them.
+ast_repair_v4: false
+tier2_top_m: 25
+tier2_max_prompt_tokens: 4000
+# Pinned 2026-12-23: traj_exemplars_k 3 became the STaRK default; this experiment ran without it.
+traj_exemplars_k: 0
+# Pinned 2026-12-24: the round-10 plan flags became the default; this experiment ran without.
+plan_semantic_soft: false
+plan_attr_schema_check: false
+graph_evidence_rerank: 0
+graph_evidence_candidates: false

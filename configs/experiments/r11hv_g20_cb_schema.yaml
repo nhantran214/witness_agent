@@ -1,0 +1,46 @@
+# Round 11, missing hop variables (docs/round11_notes.md §4): r11al_g20_cb plus infer_hop_vars: schema, same 300
+# questions, on a copy of the LLM cache of r11hv_g20_cb_chain. Code frozen in artifacts/ab_src/r11hv. Chain: scripts/r11hv.sh.
+experiment_name: r11hv_g20_cb_schema
+model_profile: gpt_oss_20b_ab
+models_config_path: configs/models.yaml
+methods:
+- witness_agent
+seed: 47
+embedder_device: cuda
+workers: 4
+cache_mode: read_write
+endpoint_aliases: true
+infer_hop_vars: "schema"
+cache_db_path: artifacts/cache/r11hv_g20_cb_schema.sqlite
+run_dir: artifacts/runs/r11hv_g20_cb_schema
+vllm_bin: .venv-vllm/bin/vllm
+splits:
+- name: cypherbench_art_dev
+  benchmark: cypherbench
+  dataset: art
+  split: dev
+  graph_profile: cypherbench_art
+  num_queries: 100
+  exclude_query_ids_path: configs/query_sets/cypherbench_art_dev_r11_exclude.txt
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_art
+- name: cypherbench_soccer_dev
+  benchmark: cypherbench
+  dataset: soccer
+  split: dev
+  graph_profile: cypherbench_soccer
+  num_queries: 100
+  exclude_query_ids_path: configs/query_sets/cypherbench_soccer_dev_r11_exclude.txt
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_soccer
+- name: cypherbench_terrorist_attack_dev
+  benchmark: cypherbench
+  dataset: terrorist_attack
+  split: dev
+  graph_profile: cypherbench_terrorist_attack
+  num_queries: 100
+  exclude_query_ids_path: configs/query_sets/cypherbench_terrorist_attack_dev_r11_exclude.txt
+  qa_path: data/raw/cypherbench/fd80c26a9f5447e4c9ba952cc70575544117306c/train.json
+  artifacts_dir: artifacts/cypherbench_terrorist_attack
+# Ran before ast_repair_v5 became the CypherBench default (2026-12-25).
+ast_repair_v5: false

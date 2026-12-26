@@ -9,6 +9,9 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from witness_rag.contracts.clauses import DomainId, OutputMode
+from witness_rag.contracts.graph_elements import WitnessEdge as WitnessEdge
+from witness_rag.contracts.graph_elements import WitnessNode as WitnessNode
+from witness_rag.contracts.proof import AnswerCover, AnswerProof, EvidenceLevel, QuestionMatch
 from witness_rag.contracts.sanitizer import sanitize_value
 
 
@@ -31,30 +34,6 @@ class CompletionStatus(StrEnum):
     TIMEOUT_FALLBACK = "TIMEOUT_FALLBACK"
     EMPTY_FAILED = "EMPTY_FAILED"
     LLM_PARSE_FAILURE = "LLM_PARSE_FAILURE"
-
-
-class WitnessNode(BaseModel):
-    """Fine-grained projected node inside a minimal witness subgraph (R2, R7)."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    domain_id: DomainId
-    element_id: str = Field(min_length=1)
-    labels: tuple[str, ...] = Field(default=())
-    projected_props: dict[str, Any] = Field(default_factory=dict)
-    is_candidate: bool | None = None
-
-
-class WitnessEdge(BaseModel):
-    """Fine-grained projected directed edge inside a minimal witness subgraph."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    edge_id: str = Field(min_length=1)
-    src: str = Field(min_length=1, description="Source node element_id")
-    tgt: str = Field(min_length=1, description="Target node element_id")
-    rel_type: str = Field(min_length=1)
-    projected_props: dict[str, Any] = Field(default_factory=dict)
 
 
 class WitnessSubgraph(BaseModel):
@@ -165,6 +144,17 @@ class RankedCandidate(BaseModel):
     tier2_rank: int | None = None
 
 
+class EvidenceEdge(BaseModel):
+    """One edge between the first answer and a node that the question names (round 11 G1)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    mention: str = Field(min_length=1)
+    mention_element_id: str = Field(min_length=1)
+    rel_type: str = Field(min_length=1)
+    edge_id: str = Field(min_length=1)
+
+
 class ClauseClassAuditDetail(BaseModel):
     """Audit outcome for one semantic clause class (monotone, non-monotone, or soft)."""
 
@@ -222,6 +212,16 @@ class WitnessArtifact(BaseModel):
     clause_proofs: ClauseProofs = Field(default_factory=ClauseProofs)
     ranked_candidates: tuple[RankedCandidate, ...] = Field(default=())
     minimality_audit: MinimalityAudit
+    # Why the first ranked answer was preferred by graph evidence; not part of the minimal
+    # witness, so the minimality audit does not cover it.
+    graph_evidence: tuple[EvidenceEdge, ...] = Field(default=())
+    # EXACT_TABLE: the executed query with a derivation per row (`witness.checker` re-checks it).
+    answer_proof: AnswerProof | None = None
+    # RANKED_ENTITIES: how the first answer is connected to what the question names.
+    answer_cover: AnswerCover | None = None
+    # EXACT_TABLE: which part of the executed query stands for which clause.
+    question_match: QuestionMatch | None = None
+    evidence_level: EvidenceLevel | None = None
 
     @model_validator(mode="after")
     def _validate_status_invariants(self) -> WitnessArtifact:

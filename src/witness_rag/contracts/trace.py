@@ -89,6 +89,18 @@ class OperatorStepRecord(BaseModel):
     db_latency_ms: float = Field(default=0.0, ge=0.0)
 
 
+class RowDerivation(BaseModel):
+    """Compact Ganepola-style why-provenance derivation for a single output row."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    row_index: int = Field(ge=0)
+    output_row: dict[str, Any] = Field(default_factory=dict)
+    node_element_ids: tuple[str, ...] = Field(default=())
+    edge_ids: tuple[str, ...] = Field(default=())
+    clause_ids: tuple[str, ...] = Field(default=())
+
+
 class Phase1RegimeABindings(BaseModel):
     """Captured Neo4j Phase 1 bindings enabling pure-Python Regime A Phase 2 replay (KTD5)."""
 
@@ -105,6 +117,10 @@ class Phase1RegimeABindings(BaseModel):
     clause_prop_map: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     absence_certificates: tuple[AbsenceCertificate, ...] = Field(default=())
     aggregate_result: AggregateResult | None = None
+    # Per-row derivations (why-provenance per output row). Kept so that offline replay rebuilds
+    # the same witness as the run; traces written before 2026-12-18 lack it (replay then falls
+    # back to the clause maps).
+    row_derivations: tuple[RowDerivation, ...] = Field(default=())
 
 
 class CandidateEvidenceRecord(BaseModel):
@@ -196,6 +212,8 @@ class RetrievalTrace(BaseModel):
     verifier_rejections: int = Field(default=0, ge=0)
     spot_check_triggered: bool = False
     error_diagnostics: tuple[str, ...] = Field(default=())
+    # Round 8: CypherBench train qids of the AST exemplars shown in the first user turn.
+    exemplar_qids: tuple[str, ...] = Field(default=())
 
     def to_safe_dict(
         self,

@@ -268,6 +268,7 @@ def _audit_monotonic_positive(
     certificate_node_ids: frozenset[str] = frozenset(),
     witness_root: str | None = None,
     required_terminal_groups: Mapping[str, frozenset[str]] | None = None,
+    row_derivation_edge_sets: Sequence[frozenset[str]] = (),
 ) -> ClassAuditResult:
     """Audit sufficiency and strict subset_f-minimality for MONOTONIC_POSITIVE clauses."""
     violations: list[str] = []
@@ -451,10 +452,26 @@ def _audit_monotonic_positive(
         for b in positive_bindings:
             if len(b.edge_ids) == 1:
                 protected.add(b.edge_ids[0])
-        redundant_cycle_edges = _edges_have_redundant_cycle(
-            witness_subgraph.edges,
-            protected_edge_ids=frozenset(protected),
-        )
+        if row_derivation_edge_sets:
+            # Per-row check: every witness edge belongs to a kept row derivation, and no row
+            # derivation contains a redundant cycle of its own.
+            covered = frozenset().union(*row_derivation_edge_sets)
+            redundant_set = {
+                e.edge_id for e in witness_subgraph.edges if e.edge_id not in covered
+            }
+            for row_edges in row_derivation_edge_sets:
+                redundant_set.update(
+                    _edges_have_redundant_cycle(
+                        [e for e in witness_subgraph.edges if e.edge_id in row_edges],
+                        protected_edge_ids=frozenset(protected),
+                    )
+                )
+            redundant_cycle_edges = sorted(redundant_set)
+        else:
+            redundant_cycle_edges = _edges_have_redundant_cycle(
+                witness_subgraph.edges,
+                protected_edge_ids=frozenset(protected),
+            )
         if redundant_cycle_edges:
             checked += 1
             violations.append(
@@ -869,11 +886,17 @@ def audit_witness_minimality(
     allow_non_minimal_slices: bool = False,
     witness_root: str | None = None,
     required_terminal_groups: Mapping[str, frozenset[str]] | None = None,
+    row_derivation_edge_sets: Sequence[frozenset[str]] = (),
 ) -> MinimalityAuditReport:
     """Run all three class-specific deterministic minimality audits and build report.
 
     Pass `witness_root` + `required_terminal_groups` (derived from Phase-1 clause anchors, not
     from W*) to audit sufficiency and leave-one-out minimality against the specification.
+
+    Pass `row_derivation_edge_sets` (Regime A, DISTINCT: the one derivation kept per output
+    row) to check single-derivation minimality per row instead of on the union of rows: two
+    rows sharing two nodes (same weapon, same country) form a cycle in the union although
+    each row's derivation needs all of its edges.
     """
     proofs = clause_proofs or ClauseProofs()
     group_witnesses = (
@@ -907,6 +930,7 @@ def audit_witness_minimality(
         certificate_node_ids=frozenset(cert_node_ids),
         witness_root=witness_root,
         required_terminal_groups=required_terminal_groups,
+        row_derivation_edge_sets=row_derivation_edge_sets,
     )
 
     non_mono_res = _audit_non_monotonic_certificates(

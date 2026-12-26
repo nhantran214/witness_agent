@@ -85,6 +85,8 @@ class SchemaSymbolRegistry:
         rel_properties_by_type: Mapping[str, Iterable[str]] | None = None,
     ) -> None:
         self.profile = schema_profile
+        # Ablation (AgentBudgetConfig.reciprocity_lock).
+        self.reciprocity_lock = True
         self.domain_id_property = domain_id_property
 
         self._valid_labels: frozenset[str] = frozenset(schema_profile.node_labels)
@@ -201,6 +203,11 @@ class SchemaSymbolRegistry:
     def node_properties(self, label: str) -> tuple[str, ...]:
         """Sorted property names of `label` nodes (empty when no catalog is loaded)."""
         return tuple(sorted(self._node_props.get(label, frozenset())))
+
+    def node_property_type(self, label: str, prop: str) -> str | None:
+        """Ingest-profiled type of `label.prop` ('STR', 'INT', 'LIST_STR', ...), or None."""
+        types = self.profile.node_properties.get(label) or {}
+        return types.get(prop) if isinstance(types, dict) else None
 
     def label_has_property(self, label: str, prop: str) -> bool | None:
         """Whether `label` nodes carry `prop`; None when no property catalog is loaded."""
@@ -361,6 +368,12 @@ class SchemaSymbolRegistry:
                 direction="IN",
                 reciprocity_mode="DIRECTED",
                 max_reciprocity=max_rho,
+            )
+
+        if not self.reciprocity_lock and max_rho >= self.NEAR_RECIPROCITY_DISTINCT:
+            return DirectionDecision(
+                direction="BOTH", reciprocity_mode="DIRECTED", max_reciprocity=max_rho,
+                is_same_label_symmetric=same_label, note="Reciprocity lock disabled.",
             )
 
         # AUTO or BOTH: apply reciprocity protection first!

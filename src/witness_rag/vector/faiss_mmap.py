@@ -101,10 +101,12 @@ class Qwen3Embedder:
         *,
         device: str = "cpu",
         dim: int = 1024,
+        max_seq_length: int | None = None,
     ) -> None:
         self._model_id = model_id
         self._device = device
         self._dim = dim
+        self._max_seq_length = max_seq_length or self.MAX_SEQ_LENGTH
         self._model: Any = None
 
     @property
@@ -121,6 +123,7 @@ class Qwen3Embedder:
 
     # Indexed texts are bounded (identity <= 512 chars, context window <= 1500 chars), so 512
     # tokens loses nothing while the model default (32k) makes batches OOM a 16 GiB GPU.
+    # Long-document indexes (STaRK-protocol VSS) pass `max_seq_length` explicitly.
     MAX_SEQ_LENGTH = 512
 
     def _load(self) -> Any:
@@ -132,7 +135,7 @@ class Qwen3Embedder:
             if self._device.startswith("cuda"):
                 kwargs["model_kwargs"] = {"torch_dtype": torch.float16}
             model = SentenceTransformer(self._model_id, device=self._device, **kwargs)
-            model.max_seq_length = self.MAX_SEQ_LENGTH
+            model.max_seq_length = self._max_seq_length
             self._model = model
         return self._model
 
